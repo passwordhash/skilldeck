@@ -1,0 +1,9 @@
+/skilldeck
+/dist/
+/bin/
+/web/node_modules/
+/web/dist/
+.DS_Store
+*.db
+*.db-shm
+*.db-wal
