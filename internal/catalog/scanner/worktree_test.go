@@ -99,6 +99,8 @@ func TestWorktreeResolverComputeWorktreeDeltas(t *testing.T) {
 	writeTestFile(t, filepath.Join(worktree, "AGENTS.md"), "# Primary Agents\nline two\n")
 	writeTestFile(t, filepath.Join(worktree, ".agents", "skills", "same", "SKILL.md"), "---\nname: same\n---\nbody\n")
 	writeTestFile(t, filepath.Join(worktree, ".agents", "skills", "added", "SKILL.md"), "---\nname: added\n---\nnew skill\n")
+	writeTestFile(t, filepath.Join(worktree, ".codex", "sessions", "ignore.jsonl"), "{\"ignored\":true}\n")
+	writeTestFile(t, filepath.Join(worktree, ".agents", "cache", "ignore.txt"), "cached\n")
 
 	resolver := NewWorktreeResolver()
 	group := WorktreeGroup{

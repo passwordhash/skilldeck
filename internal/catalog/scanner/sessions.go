@@ -24,19 +24,142 @@ const (
 )
 
 var (
-	piSkillTagPattern         = regexp.MustCompile(`<skill\s+[^>]*name="([^"]+)"[^>]*location="([^"]*)"[^>]*>`)
-	piSkillTagNameOnlyPattern = regexp.MustCompile(`<skill\s+[^>]*name="([^"]+)"[^>]*>`)
-	codexSkillBlockPattern    = regexp.MustCompile(`(?s)<skill>\s*<name>([^<]+)</name>(?:\s*<path>([^<]+)</path>)?`)
-	antigravitySkillPattern   = regexp.MustCompile(`<SKILL>The user has explicitly invoked the \(([^)]+)\) skill\.`)
-	skillPathInTextPattern    = regexp.MustCompile(`([A-Za-z0-9_./~:-]+/SKILL\.md)`)
+	piSkillOpenTagPattern   = regexp.MustCompile(`<skill\s+([^>]+)>`)
+	piAttrNamePattern       = regexp.MustCompile(`\bname="([^"]+)"`)
+	piAttrLocationPattern   = regexp.MustCompile(`\blocation="([^"]*)"`)
+	codexSkillBlockPattern  = regexp.MustCompile(`(?s)<skill>\s*<name>([^<]+)</name>(?:\s*<path>([^<]+)</path>)?`)
+	antigravitySkillPattern = regexp.MustCompile(`<SKILL>The user has explicitly invoked the \(([^)]+)\) skill\.`)
+	skillPathInTextPattern  = regexp.MustCompile(`([A-Za-z0-9_./~:-]+/SKILL\.md)`)
 )
 
-func ParsePiSessionJSONL(reader io.Reader, filePath string) (string, []models.SessionActivation, error) {
+type ParsedSession struct {
+	ProjectHint string
+	Activations []models.SessionActivation
+}
+
+type ParseAntigravityParams struct {
+	Reader        io.Reader
+	FullReader    io.Reader
+	FilePath      string
+	WorkspaceHint string
+}
+
+type IndexSessionsResult struct {
+	Records []models.SessionFileRecord
+	Stats   map[string]models.SessionUsageStat
+}
+
+type SessionIndexer struct {
+	registry *harnesses.Registry
+	homeDir  string
+}
+
+type discoveredSessionFile struct {
+	filePath  string
+	harnessID models.HarnessID
+}
+
+func NewSessionIndexer(registry *harnesses.Registry, homeDir string) *SessionIndexer {
+	return &SessionIndexer{
+		registry: registry,
+		homeDir:  homeDir,
+	}
+}
+
+func (s *SessionIndexer) IndexSessions(
+	ctx context.Context,
+	cached map[string]models.SessionFileRecord,
+	since time.Time,
+) (IndexSessionsResult, error) {
+	if err := ctx.Err(); err != nil {
+		return IndexSessionsResult{}, fmt.Errorf("IndexSessions: %w", err)
+	}
+
+	homeDir := s.homeDir
+	if homeDir == "" {
+		resolved, err := os.UserHomeDir()
+		if err != nil {
+			return IndexSessionsResult{}, fmt.Errorf("IndexSessions: %w", err)
+		}
+		homeDir = resolved
+	}
+
+	discovered := discoverSessionFiles(homeDir)
+	records := make([]models.SessionFileRecord, 0, len(discovered))
+
+	for _, item := range discovered {
+		if err := ctx.Err(); err != nil {
+			return IndexSessionsResult{}, fmt.Errorf("IndexSessions: %w", err)
+		}
+		statInfo, statErr := os.Stat(item.filePath)
+		if statErr != nil || statInfo.IsDir() {
+			continue
+		}
+		mtimeUnix := statInfo.ModTime().Unix()
+		sizeBytes := statInfo.Size()
+
+		if cached != nil {
+			if prev, exists := cached[item.filePath]; exists && prev.MtimeUnix == mtimeUnix && prev.SizeBytes == sizeBytes {
+				records = append(records, prev)
+				continue
+			}
+		}
+
+		parsed, parseErr := parseSessionFileByHarness(ctx, item.harnessID, item.filePath)
+		if parseErr != nil {
+			if ctx.Err() != nil {
+				return IndexSessionsResult{}, fmt.Errorf("IndexSessions: %w", parseErr)
+			}
+			continue
+		}
+		records = append(records, models.SessionFileRecord{
+			FilePath:    item.filePath,
+			HarnessID:   item.harnessID,
+			MtimeUnix:   mtimeUnix,
+			SizeBytes:   sizeBytes,
+			ProjectHint: parsed.ProjectHint,
+			Activations: parsed.Activations,
+		})
+	}
+
+	extraActivations := make([]models.SessionActivation, 0)
+	if s.registry != nil {
+		for _, adapter := range s.registry.List() {
+			id := adapter.Descriptor().ID
+			if id == models.HarnessPi || id == models.HarnessCodex || id == models.HarnessAntigravity {
+				continue
+			}
+			items, err := adapter.ScanSessionActivations(ctx, since)
+			if err != nil {
+				continue
+			}
+			extraActivations = append(extraActivations, items...)
+		}
+	}
+
+	stats := aggregateUsageStats(records, extraActivations, since)
+
+	sort.SliceStable(records, func(i int, j int) bool {
+		return records[i].FilePath < records[j].FilePath
+	})
+	return IndexSessionsResult{
+		Records: records,
+		Stats:   stats,
+	}, nil
+}
+
+func ParsePiSessionJSONL(ctx context.Context, reader io.Reader, filePath string) (ParsedSession, error) {
+	if err := ctx.Err(); err != nil {
+		return ParsedSession{}, fmt.Errorf("ParsePiSessionJSONL: %w", err)
+	}
 	lineScanner := newLargeLineScanner(reader)
 	projectHint := ""
 	activations := make([]models.SessionActivation, 0)
 
 	for lineScanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return ParsedSession{}, fmt.Errorf("ParsePiSessionJSONL: %w", err)
+		}
 		line := strings.TrimSpace(lineScanner.Text())
 		if line == "" {
 			continue
@@ -69,49 +192,184 @@ func ParsePiSessionJSONL(reader io.Reader, filePath string) (string, []models.Se
 				}
 			}
 		default:
-			msgMap := extractMessageMap(record)
-			if msgMap == nil {
+			messageMap := extractMessageMap(record)
+			if messageMap == nil {
 				continue
 			}
-			role := stringFromMap(msgMap, "role")
+			role := stringFromMap(messageMap, "role")
 			switch role {
 			case "user":
-				text := extractTextContent(msgMap["content"])
-				for _, match := range piSkillTagPattern.FindAllStringSubmatch(text, -1) {
-					activations = append(activations, models.SessionActivation{
-						EntitySlug:  strings.TrimSpace(match[1]),
-						EntityPath:  strings.TrimSpace(match[2]),
-						EntityKind:  models.EntityKindSkill,
-						HarnessID:   models.HarnessPi,
-						ProjectHint: projectHint,
-						SessionFile: filePath,
-						ActivatedAt: timestamp,
-						Explicit:    true,
-					})
-				}
-				if !piSkillTagPattern.MatchString(text) {
-					for _, match := range piSkillTagNameOnlyPattern.FindAllStringSubmatch(text, -1) {
-						activations = append(activations, models.SessionActivation{
-							EntitySlug:  strings.TrimSpace(match[1]),
-							EntityKind:  models.EntityKindSkill,
-							HarnessID:   models.HarnessPi,
-							ProjectHint: projectHint,
-							SessionFile: filePath,
-							ActivatedAt: timestamp,
-							Explicit:    true,
-						})
-					}
-				}
+				text := extractTextContent(messageMap["content"])
+				found := extractPiSkillTagActivations(text, filePath, projectHint, timestamp)
+				activations = append(activations, found...)
 			case "assistant":
-				found := parsePiAssistantToolCalls(msgMap["content"], filePath, projectHint, timestamp)
+				found := parsePiAssistantToolCalls(messageMap["content"], filePath, projectHint, timestamp)
 				activations = append(activations, found...)
 			}
 		}
 	}
 	if err := lineScanner.Err(); err != nil {
-		return projectHint, activations, fmt.Errorf("ParsePiSessionJSONL: %w", err)
+		return ParsedSession{
+			ProjectHint: projectHint,
+			Activations: activations,
+		}, fmt.Errorf("ParsePiSessionJSONL: %w", err)
 	}
-	return projectHint, activations, nil
+	return ParsedSession{
+		ProjectHint: projectHint,
+		Activations: activations,
+	}, nil
+}
+
+func ParseCodexSessionJSONL(ctx context.Context, reader io.Reader, filePath string) (ParsedSession, error) {
+	if err := ctx.Err(); err != nil {
+		return ParsedSession{}, fmt.Errorf("ParseCodexSessionJSONL: %w", err)
+	}
+	lineScanner := newLargeLineScanner(reader)
+	projectHint := ""
+	activations := make([]models.SessionActivation, 0)
+
+	for lineScanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return ParsedSession{}, fmt.Errorf("ParseCodexSessionJSONL: %w", err)
+		}
+		line := strings.TrimSpace(lineScanner.Text())
+		if line == "" {
+			continue
+		}
+		record := make(map[string]any)
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			continue
+		}
+		timestamp := extractTimestamp(record)
+		recordType := stringFromMap(record, "type")
+		payload := mapFromAny(record["payload"])
+
+		switch recordType {
+		case "session_meta":
+			if cwd := stringFromMap(payload, "cwd"); cwd != "" {
+				projectHint = cwd
+			}
+		case "response_item":
+			found := parseCodexResponseItem(payload, filePath, projectHint, timestamp)
+			activations = append(activations, found...)
+		}
+	}
+	if err := lineScanner.Err(); err != nil {
+		return ParsedSession{
+			ProjectHint: projectHint,
+			Activations: activations,
+		}, fmt.Errorf("ParseCodexSessionJSONL: %w", err)
+	}
+	return ParsedSession{
+		ProjectHint: projectHint,
+		Activations: activations,
+	}, nil
+}
+
+func ParseAntigravityTranscriptJSONL(ctx context.Context, params ParseAntigravityParams) (ParsedSession, error) {
+	if err := ctx.Err(); err != nil {
+		return ParsedSession{}, fmt.Errorf("ParseAntigravityTranscriptJSONL: %w", err)
+	}
+	lineScanner := newLargeLineScanner(params.Reader)
+	var fullScanner *bufio.Scanner
+	if params.FullReader != nil {
+		fullScanner = newLargeLineScanner(params.FullReader)
+	}
+
+	activations := make([]models.SessionActivation, 0)
+	for lineScanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return ParsedSession{}, fmt.Errorf("ParseAntigravityTranscriptJSONL: %w", err)
+		}
+		line := strings.TrimSpace(lineScanner.Text())
+		if line == "" {
+			continue
+		}
+		fullLine := scanNextNonEmptyLine(fullScanner)
+
+		record := make(map[string]any)
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			continue
+		}
+		timestamp := extractTimestamp(record)
+		recordType := stringFromMap(record, "type")
+
+		switch recordType {
+		case "USER_INPUT":
+			text := extractTextContent(record["content"])
+			if hasTruncatedField(record, "content") && fullLine != "" {
+				fullRecord := parseAlignedFullRecord(record, fullLine)
+				if fullRecord != nil {
+					text = extractTextContent(fullRecord["content"])
+				}
+			}
+			for _, match := range antigravitySkillPattern.FindAllStringSubmatch(text, -1) {
+				activations = append(activations, models.SessionActivation{
+					EntitySlug:  strings.TrimSpace(match[1]),
+					EntityKind:  models.EntityKindSkill,
+					HarnessID:   models.HarnessAntigravity,
+					ProjectHint: params.WorkspaceHint,
+					SessionFile: params.FilePath,
+					ActivatedAt: timestamp,
+					Explicit:    true,
+				})
+			}
+		case "PLANNER_RESPONSE":
+			toolCallsRaw := record["tool_calls"]
+			if hasTruncatedField(record, "tool_calls") && fullLine != "" {
+				fullRecord := parseAlignedFullRecord(record, fullLine)
+				if fullRecord != nil {
+					toolCallsRaw = fullRecord["tool_calls"]
+				}
+			}
+			found := parseAntigravityToolCalls(toolCallsRaw, params.FilePath, params.WorkspaceHint, timestamp)
+			activations = append(activations, found...)
+		}
+	}
+	if err := lineScanner.Err(); err != nil {
+		return ParsedSession{
+			ProjectHint: params.WorkspaceHint,
+			Activations: activations,
+		}, fmt.Errorf("ParseAntigravityTranscriptJSONL: %w", err)
+	}
+	return ParsedSession{
+		ProjectHint: params.WorkspaceHint,
+		Activations: activations,
+	}, nil
+}
+
+func extractPiSkillTagActivations(text string, filePath string, projectHint string, timestamp time.Time) []models.SessionActivation {
+	matches := piSkillOpenTagPattern.FindAllStringSubmatch(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	activations := make([]models.SessionActivation, 0, len(matches))
+	for _, match := range matches {
+		attrs := match[1]
+		nameMatch := piAttrNamePattern.FindStringSubmatch(attrs)
+		if len(nameMatch) < 2 {
+			continue
+		}
+		slug := strings.TrimSpace(nameMatch[1])
+		if slug == "" {
+			continue
+		}
+		location := ""
+		if locationMatch := piAttrLocationPattern.FindStringSubmatch(attrs); len(locationMatch) >= 2 {
+			location = strings.TrimSpace(locationMatch[1])
+		}
+		activations = append(activations, models.SessionActivation{
+			EntitySlug:  slug,
+			EntityPath:  location,
+			EntityKind:  models.EntityKindSkill,
+			HarnessID:   models.HarnessPi,
+			ProjectHint: projectHint,
+			SessionFile: filePath,
+			ActivatedAt: timestamp,
+			Explicit:    true,
+		})
+	}
+	return activations
 }
 
 func extractPiCustomPromptSlug(record map[string]any) string {
@@ -124,6 +382,13 @@ func extractPiCustomPromptSlug(record map[string]any) string {
 		}
 		if prompt := stringFromMap(dataMap, "prompt"); prompt != "" {
 			return prompt
+		}
+		if raw := stringFromMap(dataMap, "raw"); raw != "" {
+			trimmed := strings.TrimPrefix(strings.TrimSpace(raw), "/")
+			fields := strings.Fields(trimmed)
+			if len(fields) > 0 {
+				return fields[0]
+			}
 		}
 	}
 	return stringFromMap(record, "name")
@@ -187,40 +452,6 @@ func parsePiAssistantToolCalls(content any, filePath string, projectHint string,
 		}
 	}
 	return activations
-}
-
-func ParseCodexSessionJSONL(reader io.Reader, filePath string) (string, []models.SessionActivation, error) {
-	lineScanner := newLargeLineScanner(reader)
-	projectHint := ""
-	activations := make([]models.SessionActivation, 0)
-
-	for lineScanner.Scan() {
-		line := strings.TrimSpace(lineScanner.Text())
-		if line == "" {
-			continue
-		}
-		record := make(map[string]any)
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			continue
-		}
-		timestamp := extractTimestamp(record)
-		recordType := stringFromMap(record, "type")
-		payload := mapFromAny(record["payload"])
-
-		switch recordType {
-		case "session_meta":
-			if cwd := stringFromMap(payload, "cwd"); cwd != "" {
-				projectHint = cwd
-			}
-		case "response_item":
-			found := parseCodexResponseItem(payload, filePath, projectHint, timestamp)
-			activations = append(activations, found...)
-		}
-	}
-	if err := lineScanner.Err(); err != nil {
-		return projectHint, activations, fmt.Errorf("ParseCodexSessionJSONL: %w", err)
-	}
-	return projectHint, activations, nil
 }
 
 func parseCodexResponseItem(payload map[string]any, filePath string, projectHint string, timestamp time.Time) []models.SessionActivation {
@@ -299,59 +530,30 @@ func parseCodexResponseItem(payload map[string]any, filePath string, projectHint
 	return activations
 }
 
-func ParseAntigravityTranscriptJSONL(reader io.Reader, fullReader io.Reader, filePath string, workspaceHint string) ([]models.SessionActivation, error) {
-	lineScanner := newLargeLineScanner(reader)
-	var fullScanner *bufio.Scanner
-	if fullReader != nil {
-		fullScanner = newLargeLineScanner(fullReader)
+func scanNextNonEmptyLine(lineScanner *bufio.Scanner) string {
+	if lineScanner == nil {
+		return ""
 	}
-
-	activations := make([]models.SessionActivation, 0)
 	for lineScanner.Scan() {
-		fullLine := ""
-		if fullScanner != nil && fullScanner.Scan() {
-			fullLine = strings.TrimSpace(fullScanner.Text())
+		trimmed := strings.TrimSpace(lineScanner.Text())
+		if trimmed != "" {
+			return trimmed
 		}
-		line := strings.TrimSpace(lineScanner.Text())
-		if line == "" {
-			continue
-		}
-		record := make(map[string]any)
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			continue
-		}
-		timestamp := extractTimestamp(record)
-		recordType := stringFromMap(record, "type")
+	}
+	return ""
+}
 
-		switch recordType {
-		case "USER_INPUT":
-			text := extractTextContent(record["content"])
-			if hasTruncatedField(record, "content") && fullLine != "" {
-				fullRecord := make(map[string]any)
-				if err := json.Unmarshal([]byte(fullLine), &fullRecord); err == nil {
-					text = extractTextContent(fullRecord["content"])
-				}
-			}
-			for _, match := range antigravitySkillPattern.FindAllStringSubmatch(text, -1) {
-				activations = append(activations, models.SessionActivation{
-					EntitySlug:  strings.TrimSpace(match[1]),
-					EntityKind:  models.EntityKindSkill,
-					HarnessID:   models.HarnessAntigravity,
-					ProjectHint: workspaceHint,
-					SessionFile: filePath,
-					ActivatedAt: timestamp,
-					Explicit:    true,
-				})
-			}
-		case "PLANNER_RESPONSE":
-			found := parseAntigravityToolCalls(record["tool_calls"], filePath, workspaceHint, timestamp)
-			activations = append(activations, found...)
-		}
+func parseAlignedFullRecord(compactRecord map[string]any, fullLine string) map[string]any {
+	fullRecord := make(map[string]any)
+	if err := json.Unmarshal([]byte(fullLine), &fullRecord); err != nil {
+		return nil
 	}
-	if err := lineScanner.Err(); err != nil {
-		return activations, fmt.Errorf("ParseAntigravityTranscriptJSONL: %w", err)
+	compactStep, hasCompactStep := compactRecord["step_index"]
+	fullStep, hasFullStep := fullRecord["step_index"]
+	if hasCompactStep && hasFullStep && compactStep != fullStep {
+		return nil
 	}
-	return activations, nil
+	return fullRecord
 }
 
 func parseAntigravityToolCalls(rawCalls any, filePath string, workspaceHint string, timestamp time.Time) []models.SessionActivation {
@@ -417,99 +619,6 @@ func parseAntigravityToolCalls(rawCalls any, filePath string, workspaceHint stri
 	return activations
 }
 
-type SessionIndexer struct {
-	registry *harnesses.Registry
-	homeDir  string
-}
-
-func NewSessionIndexer(registry *harnesses.Registry, homeDir string) *SessionIndexer {
-	return &SessionIndexer{
-		registry: registry,
-		homeDir:  homeDir,
-	}
-}
-
-type discoveredSessionFile struct {
-	filePath  string
-	harnessID models.HarnessID
-}
-
-func (s *SessionIndexer) IndexSessions(
-	ctx context.Context,
-	cached map[string]models.SessionFileRecord,
-	since time.Time,
-) ([]models.SessionFileRecord, map[string]models.SessionUsageStat, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, fmt.Errorf("IndexSessions: %w", err)
-	}
-
-	homeDir := s.homeDir
-	if homeDir == "" {
-		resolved, err := os.UserHomeDir()
-		if err != nil {
-			return nil, nil, fmt.Errorf("IndexSessions: %w", err)
-		}
-		homeDir = resolved
-	}
-
-	discovered := discoverSessionFiles(homeDir)
-	records := make([]models.SessionFileRecord, 0, len(discovered))
-
-	for _, item := range discovered {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, fmt.Errorf("IndexSessions: %w", err)
-		}
-		statInfo, statErr := os.Stat(item.filePath)
-		if statErr != nil || statInfo.IsDir() {
-			continue
-		}
-		mtimeUnix := statInfo.ModTime().Unix()
-		sizeBytes := statInfo.Size()
-
-		if cached != nil {
-			if prev, exists := cached[item.filePath]; exists && prev.MtimeUnix == mtimeUnix && prev.SizeBytes == sizeBytes {
-				records = append(records, prev)
-				continue
-			}
-		}
-
-		projectHint, activations, parseErr := parseSessionFileByHarness(item.harnessID, item.filePath)
-		if parseErr != nil {
-			continue
-		}
-		records = append(records, models.SessionFileRecord{
-			FilePath:    item.filePath,
-			HarnessID:   item.harnessID,
-			MtimeUnix:   mtimeUnix,
-			SizeBytes:   sizeBytes,
-			ProjectHint: projectHint,
-			Activations: activations,
-		})
-	}
-
-	extraActivations := make([]models.SessionActivation, 0)
-	if s.registry != nil {
-		for _, adapter := range s.registry.List() {
-			id := adapter.Descriptor().ID
-			if id == models.HarnessPi || id == models.HarnessCodex || id == models.HarnessAntigravity {
-				continue
-			}
-			items, err := adapter.ScanSessionActivations(ctx, since)
-			if err != nil {
-				continue
-			}
-			extraActivations = append(extraActivations, items...)
-		}
-	}
-
-	stats := aggregateUsageStats(records, extraActivations, since)
-
-	sort.SliceStable(records, func(i int, j int) bool {
-		return records[i].FilePath < records[j].FilePath
-	})
-	return records, stats, nil
-}
-
 func discoverSessionFiles(homeDir string) []discoveredSessionFile {
 	files := make([]discoveredSessionFile, 0)
 
@@ -563,18 +672,18 @@ func walkJSONLFiles(root string) []string {
 	return results
 }
 
-func parseSessionFileByHarness(harnessID models.HarnessID, filePath string) (string, []models.SessionActivation, error) {
+func parseSessionFileByHarness(ctx context.Context, harnessID models.HarnessID, filePath string) (ParsedSession, error) {
 	file, err := os.Open(filePath)
 	if err != nil {
-		return "", nil, fmt.Errorf("parseSessionFileByHarness: %w", err)
+		return ParsedSession{}, fmt.Errorf("parseSessionFileByHarness: %w", err)
 	}
 	defer func() { _ = file.Close() }()
 
 	switch harnessID {
 	case models.HarnessPi:
-		return ParsePiSessionJSONL(file, filePath)
+		return ParsePiSessionJSONL(ctx, file, filePath)
 	case models.HarnessCodex:
-		return ParseCodexSessionJSONL(file, filePath)
+		return ParseCodexSessionJSONL(ctx, file, filePath)
 	case models.HarnessAntigravity:
 		var fullReader io.Reader
 		fullPath := filepath.Join(filepath.Dir(filePath), "transcript_full.jsonl")
@@ -582,10 +691,13 @@ func parseSessionFileByHarness(harnessID models.HarnessID, filePath string) (str
 			defer func() { _ = fullFile.Close() }()
 			fullReader = fullFile
 		}
-		activations, parseErr := ParseAntigravityTranscriptJSONL(file, fullReader, filePath, "")
-		return "", activations, parseErr
+		return ParseAntigravityTranscriptJSONL(ctx, ParseAntigravityParams{
+			Reader:     file,
+			FullReader: fullReader,
+			FilePath:   filePath,
+		})
 	default:
-		return "", nil, nil
+		return ParsedSession{}, nil
 	}
 }
 
@@ -616,8 +728,7 @@ func aggregateUsageStats(
 		}
 		if !activation.ActivatedAt.IsZero() {
 			if stat.LastActivatedAt == nil || activation.ActivatedAt.After(*stat.LastActivatedAt) {
-				ts := activation.ActivatedAt
-				stat.LastActivatedAt = &ts
+				stat.LastActivatedAt = new(activation.ActivatedAt)
 			}
 		}
 		stats[activation.EntitySlug] = stat
