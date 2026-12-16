@@ -12,9 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/BurntSushi/toml"
-	"gopkg.in/yaml.v3"
-
 	"github.com/passwordhash/skilldeck/internal/catalog/domain"
 	"github.com/passwordhash/skilldeck/internal/catalog/harnesses"
 	"github.com/passwordhash/skilldeck/internal/catalog/models"
@@ -741,11 +738,11 @@ func attachMatchingWorktreeDeltas(accumulator *scanAccumulator, entity *models.E
 	if !hasDeltas {
 		return
 	}
-	relPath, relErr := filepath.Rel(mount.ProjectRoot, mount.MountPath)
-	if relErr != nil {
+	relativePath, relativeErr := filepath.Rel(mount.ProjectRoot, mount.MountPath)
+	if relativeErr != nil {
 		return
 	}
-	slashedRel := filepath.ToSlash(relPath)
+	slashedRel := filepath.ToSlash(relativePath)
 	existingKeys := make(map[string]struct{}, len(entity.WorktreeDeltas))
 	for _, existing := range entity.WorktreeDeltas {
 		existingKeys[existing.WorktreePath+"|"+existing.RelativePath] = struct{}{}
@@ -936,132 +933,15 @@ func classifySourceForPath(accumulator *scanAccumulator, realPath string, projec
 }
 
 func parseDocumentFallback(kind models.EntityKind, raw string) (DocumentParseOutput, error) {
-	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
-
-	var meta models.FrontmatterMeta
-	bodyStartLine := 0
-
-	firstTrimmed := ""
-	if len(lines) > 0 {
-		firstTrimmed = strings.TrimSpace(lines[0])
+	parsed, err := domain.ParseDocument(kind, raw)
+	if err != nil {
+		return DocumentParseOutput{}, fmt.Errorf("parseDocumentFallback: %w", err)
 	}
-
-	switch firstTrimmed {
-	case "---":
-		endIndex := findClosingDelimiter(lines, "---")
-		if endIndex > 0 {
-			yamlText := strings.Join(lines[1:endIndex], "\n")
-			meta = parseFrontmatterYAML(yamlText)
-			bodyStartLine = endIndex + 1
-		}
-	case "+++":
-		endIndex := findClosingDelimiter(lines, "+++")
-		if endIndex > 0 {
-			tomlText := strings.Join(lines[1:endIndex], "\n")
-			meta = parseFrontmatterTOML(tomlText)
-			bodyStartLine = endIndex + 1
-		}
-	default:
-		if kind == models.EntityKindAgent && strings.Contains(normalized, "developer_instructions") {
-			meta = parseFrontmatterTOML(normalized)
-			body := stringFromMap(meta.RawFields, "developer_instructions")
-			return DocumentParseOutput{
-				Frontmatter: meta,
-				Body:        body,
-				Blocks:      domain.SplitMarkdownBlocks(body, 1),
-			}, nil
-		}
-	}
-
-	body := strings.Join(lines[bodyStartLine:], "\n")
-	blocks := domain.SplitMarkdownBlocks(body, bodyStartLine+1)
 	return DocumentParseOutput{
-		Frontmatter: meta,
-		Body:        body,
-		Blocks:      blocks,
+		Frontmatter: parsed.Frontmatter,
+		Body:        parsed.Body,
+		Blocks:      parsed.Blocks,
 	}, nil
-}
-
-func findClosingDelimiter(lines []string, delimiter string) int {
-	for index := 1; index < len(lines); index++ {
-		if strings.TrimSpace(lines[index]) == delimiter {
-			return index
-		}
-	}
-	return -1
-}
-
-func parseFrontmatterYAML(yamlText string) models.FrontmatterMeta {
-	rawFields := make(map[string]any)
-	_ = yaml.Unmarshal([]byte(yamlText), &rawFields)
-	return buildFrontmatterMeta(rawFields)
-}
-
-func parseFrontmatterTOML(tomlText string) models.FrontmatterMeta {
-	rawFields := make(map[string]any)
-	_ = toml.Unmarshal([]byte(tomlText), &rawFields)
-	return buildFrontmatterMeta(rawFields)
-}
-
-func buildFrontmatterMeta(rawFields map[string]any) models.FrontmatterMeta {
-	if rawFields == nil {
-		rawFields = make(map[string]any)
-	}
-	meta := models.FrontmatterMeta{
-		Name:         stringFromMap(rawFields, "name"),
-		Description:  stringFromMap(rawFields, "description"),
-		ArgumentHint: stringFromMap(rawFields, "argument-hint"),
-		Skills:       stringSliceFromMap(rawFields, "skills"),
-		ExcludeTools: stringSliceFromMap(rawFields, "exclude-tools"),
-		RawFields:    rawFields,
-	}
-	if value, ok := rawFields["disable-model-invocation"].(bool); ok {
-		meta.DisableModelInvocation = value
-	}
-	if value, ok := rawFields["allow-implicit-invocation"].(bool); ok {
-		meta.AllowImplicitInvocation = new(value)
-	}
-	return meta
-}
-
-func stringFromMap(values map[string]any, key string) string {
-	raw, exists := values[key]
-	if !exists || raw == nil {
-		return ""
-	}
-	text, ok := raw.(string)
-	if !ok {
-		return ""
-	}
-	return strings.TrimSpace(text)
-}
-
-func stringSliceFromMap(values map[string]any, key string) []string {
-	raw, exists := values[key]
-	if !exists || raw == nil {
-		return nil
-	}
-	switch typed := raw.(type) {
-	case []any:
-		result := make([]string, 0, len(typed))
-		for _, item := range typed {
-			if text, isStr := item.(string); isStr && strings.TrimSpace(text) != "" {
-				result = append(result, strings.TrimSpace(text))
-			}
-		}
-		return result
-	case []string:
-		result := make([]string, 0, len(typed))
-		for _, item := range typed {
-			if trimmed := strings.TrimSpace(item); trimmed != "" {
-				result = append(result, trimmed)
-			}
-		}
-		return result
-	default:
-		return nil
-	}
 }
 
 func deriveSlugFromPath(path string, kind models.EntityKind) string {

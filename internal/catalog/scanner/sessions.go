@@ -814,7 +814,7 @@ func hasTruncatedField(record map[string]any, fieldName string) bool {
 		return false
 	}
 	for _, item := range items {
-		if text, isStr := item.(string); isStr && text == fieldName {
+		if text, isString := item.(string); isString && text == fieldName {
 			return true
 		}
 	}
@@ -870,4 +870,16 @@ func extractSkillPathsFromText(text string) []string {
 func slugFromSkillMDPath(skillMDPath string) string {
 	cleaned := filepath.Clean(skillMDPath)
 	return filepath.Base(filepath.Dir(cleaned))
+}
+
+func stringFromMap(values map[string]any, key string) string {
+	raw, exists := values[key]
+	if !exists || raw == nil {
+		return ""
+	}
+	text, ok := raw.(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(text)
 }
