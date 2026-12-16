@@ -14,6 +14,13 @@ import (
 	"github.com/passwordhash/skilldeck/internal/catalog/models"
 )
 
+type CreateBackupParams struct {
+	IssueKind  models.IssueKind
+	Summary    string
+	TargetPath string
+	Meta       map[string]string
+}
+
 type BackupManager struct {
 	backupsRoot string
 }
@@ -22,11 +29,11 @@ func NewBackupManager(backupsRoot string) *BackupManager {
 	return &BackupManager{backupsRoot: backupsRoot}
 }
 
-func (b *BackupManager) CreateBackup(ctx context.Context, issueKind models.IssueKind, summary, targetPath string, meta map[string]string) (models.BackupRecord, error) {
+func (b *BackupManager) CreateBackup(ctx context.Context, params CreateBackupParams) (models.BackupRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return models.BackupRecord{}, fmt.Errorf("CreateBackup: %w", err)
 	}
-	info, err := os.Lstat(targetPath)
+	info, err := os.Lstat(params.TargetPath)
 	if err != nil {
 		return models.BackupRecord{}, fmt.Errorf("CreateBackup: %w", err)
 	}
@@ -36,14 +43,14 @@ func (b *BackupManager) CreateBackup(ctx context.Context, issueKind models.Issue
 	if err := os.MkdirAll(backupDir, 0o755); err != nil {
 		return models.BackupRecord{}, fmt.Errorf("CreateBackup: %w", err)
 	}
-	restoreMeta := make(map[string]string, len(meta)+2)
-	for key, value := range meta {
+	restoreMeta := make(map[string]string, len(params.Meta)+2)
+	for key, value := range params.Meta {
 		restoreMeta[key] = value
 	}
 	payloadPath := filepath.Join(backupDir, "payload")
 	switch {
 	case info.Mode()&os.ModeSymlink != 0:
-		linkTarget, readErr := os.Readlink(targetPath)
+		linkTarget, readErr := os.Readlink(params.TargetPath)
 		if readErr != nil {
 			return models.BackupRecord{}, fmt.Errorf("CreateBackup: %w", readErr)
 		}
@@ -51,20 +58,20 @@ func (b *BackupManager) CreateBackup(ctx context.Context, issueKind models.Issue
 		restoreMeta["symlinkTarget"] = linkTarget
 	case info.IsDir():
 		restoreMeta["entryType"] = "directory"
-		if err := copyDirectory(targetPath, payloadPath); err != nil {
+		if err := copyDirectory(params.TargetPath, payloadPath); err != nil {
 			return models.BackupRecord{}, fmt.Errorf("CreateBackup: %w", err)
 		}
 	default:
 		restoreMeta["entryType"] = "file"
-		if err := copyFile(targetPath, payloadPath, info.Mode().Perm()); err != nil {
+		if err := copyFile(params.TargetPath, payloadPath, info.Mode().Perm()); err != nil {
 			return models.BackupRecord{}, fmt.Errorf("CreateBackup: %w", err)
 		}
 	}
 	record := models.BackupRecord{
 		ID:           id,
-		IssueKind:    issueKind,
-		Summary:      summary,
-		OriginalPath: targetPath,
+		IssueKind:    params.IssueKind,
+		Summary:      params.Summary,
+		OriginalPath: params.TargetPath,
 		BackupDir:    backupDir,
 		RestoreMeta:  restoreMeta,
 		CreatedAt:    now,
@@ -87,27 +94,29 @@ func (b *BackupManager) RestoreBackup(ctx context.Context, record models.BackupR
 	if record.OriginalPath == "" || record.BackupDir == "" {
 		return fmt.Errorf("RestoreBackup: %w", models.ErrInvalidInput)
 	}
+	if _, err := os.Stat(record.BackupDir); err != nil {
+		return fmt.Errorf("RestoreBackup: %w", err)
+	}
 	if err := os.MkdirAll(filepath.Dir(record.OriginalPath), 0o755); err != nil {
 		return fmt.Errorf("RestoreBackup: %w", err)
 	}
-	if err := os.RemoveAll(record.OriginalPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("RestoreBackup: %w", err)
-	}
 	payloadPath := filepath.Join(record.BackupDir, "payload")
+	stagedPath := record.OriginalPath + ".skilldeck-restore-" + uuid.NewString()
 	switch record.RestoreMeta["entryType"] {
 	case "symlink":
 		linkTarget := record.RestoreMeta["symlinkTarget"]
-		if err := os.Symlink(linkTarget, record.OriginalPath); err != nil {
+		if linkTarget == "" {
+			return fmt.Errorf("RestoreBackup: %w", models.ErrInvalidInput)
+		}
+		if err := os.Symlink(linkTarget, stagedPath); err != nil {
 			return fmt.Errorf("RestoreBackup: %w", err)
 		}
 	case "directory":
-		tempDir := record.OriginalPath + ".skilldeck-restore-" + uuid.NewString()
-		if err := copyDirectory(payloadPath, tempDir); err != nil {
-			_ = os.RemoveAll(tempDir)
+		if _, err := os.Stat(payloadPath); err != nil {
 			return fmt.Errorf("RestoreBackup: %w", err)
 		}
-		if err := os.Rename(tempDir, record.OriginalPath); err != nil {
-			_ = os.RemoveAll(tempDir)
+		if err := copyDirectory(payloadPath, stagedPath); err != nil {
+			_ = os.RemoveAll(stagedPath)
 			return fmt.Errorf("RestoreBackup: %w", err)
 		}
 	default:
@@ -115,64 +124,85 @@ func (b *BackupManager) RestoreBackup(ctx context.Context, record models.BackupR
 		if err != nil {
 			return fmt.Errorf("RestoreBackup: %w", err)
 		}
-		content, err := os.ReadFile(payloadPath)
-		if err != nil {
+		if err := copyFile(payloadPath, stagedPath, info.Mode().Perm()); err != nil {
+			_ = os.RemoveAll(stagedPath)
 			return fmt.Errorf("RestoreBackup: %w", err)
 		}
-		if err := writeFileAtomic(record.OriginalPath, content, info.Mode().Perm()); err != nil {
-			return fmt.Errorf("RestoreBackup: %w", err)
-		}
+	}
+	if err := os.RemoveAll(record.OriginalPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		_ = os.RemoveAll(stagedPath)
+		return fmt.Errorf("RestoreBackup: %w", err)
+	}
+	if err := os.Rename(stagedPath, record.OriginalPath); err != nil {
+		_ = os.RemoveAll(stagedPath)
+		return fmt.Errorf("RestoreBackup: %w", err)
 	}
 	return nil
 }
 
 func copyDirectory(sourceDir, targetDir string) error {
-	return filepath.WalkDir(sourceDir, func(path string, entry os.DirEntry, walkErr error) error {
+	err := filepath.WalkDir(sourceDir, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			return walkErr
+			return fmt.Errorf("copyDirectory: %w", walkErr)
 		}
-		relPath, err := filepath.Rel(sourceDir, path)
+		relativePath, err := filepath.Rel(sourceDir, path)
 		if err != nil {
-			return err
+			return fmt.Errorf("copyDirectory: %w", err)
 		}
-		destPath := filepath.Join(targetDir, relPath)
+		destinationPath := filepath.Join(targetDir, relativePath)
 		info, err := os.Lstat(path)
 		if err != nil {
-			return err
+			return fmt.Errorf("copyDirectory: %w", err)
 		}
 		switch {
 		case info.Mode()&os.ModeSymlink != 0:
 			linkTarget, err := os.Readlink(path)
 			if err != nil {
-				return err
+				return fmt.Errorf("copyDirectory: %w", err)
 			}
-			return os.Symlink(linkTarget, destPath)
+			if err := os.Symlink(linkTarget, destinationPath); err != nil {
+				return fmt.Errorf("copyDirectory: %w", err)
+			}
+			return nil
 		case info.IsDir():
-			return os.MkdirAll(destPath, info.Mode().Perm())
+			if err := os.MkdirAll(destinationPath, info.Mode().Perm()); err != nil {
+				return fmt.Errorf("copyDirectory: %w", err)
+			}
+			return nil
 		default:
-			return copyFile(path, destPath, info.Mode().Perm())
+			if err := copyFile(path, destinationPath, info.Mode().Perm()); err != nil {
+				return fmt.Errorf("copyDirectory: %w", err)
+			}
+			return nil
 		}
 	})
+	if err != nil {
+		return fmt.Errorf("copyDirectory: %w", err)
+	}
+	return nil
 }
 
 func copyFile(sourcePath, targetPath string, perm os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
-		return err
+		return fmt.Errorf("copyFile: %w", err)
 	}
 	sourceFile, err := os.Open(sourcePath)
 	if err != nil {
-		return err
+		return fmt.Errorf("copyFile: %w", err)
 	}
 	defer func() {
 		_ = sourceFile.Close()
 	}()
 	targetFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
 	if err != nil {
-		return err
+		return fmt.Errorf("copyFile: %w", err)
 	}
 	if _, err := io.Copy(targetFile, sourceFile); err != nil {
 		_ = targetFile.Close()
-		return err
+		return fmt.Errorf("copyFile: %w", err)
 	}
-	return targetFile.Close()
+	if err := targetFile.Close(); err != nil {
+		return fmt.Errorf("copyFile: %w", err)
+	}
+	return nil
 }

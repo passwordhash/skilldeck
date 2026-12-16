@@ -18,6 +18,14 @@ type AntigravityAdapter struct {
 	homeDir string
 }
 
+type discoverAntigravitySkillsParams struct {
+	DirPath     string
+	Scope       models.PolicyScope
+	ProjectRoot string
+	Config      antigravitySkillsConfig
+	IsBuiltin   bool
+}
+
 func NewAntigravityAdapter(homeDir string) *AntigravityAdapter {
 	return &AntigravityAdapter{homeDir: homeDir}
 }
@@ -49,13 +57,22 @@ func (a *AntigravityAdapter) DiscoverGlobal(ctx context.Context) ([]models.Mount
 	globalRoot := filepath.Join(a.homeDir, ".gemini", "config")
 	skillsConfig := loadAntigravitySkillsJSON(filepath.Join(globalRoot, "skills.json"))
 	mounts := make([]models.MountInstance, 0)
-	mounts = append(mounts, a.discoverSkillsDir(filepath.Join(globalRoot, "skills"), models.PolicyScopeGlobal, "", skillsConfig, false)...)
+	mounts = append(mounts, a.discoverSkillsDir(discoverAntigravitySkillsParams{
+		DirPath: filepath.Join(globalRoot, "skills"),
+		Scope:   models.PolicyScopeGlobal,
+		Config:  skillsConfig,
+	})...)
 	seenBuiltins := make(map[string]bool)
 	for _, builtinDir := range []string{
 		filepath.Join(a.homeDir, ".gemini", "antigravity", "builtin", "skills"),
 		filepath.Join(a.homeDir, ".gemini", "antigravity-cli", "builtin", "skills"),
 	} {
-		for _, mount := range a.discoverSkillsDir(builtinDir, models.PolicyScopeGlobal, "", skillsConfig, true) {
+		for _, mount := range a.discoverSkillsDir(discoverAntigravitySkillsParams{
+			DirPath:   builtinDir,
+			Scope:     models.PolicyScopeGlobal,
+			Config:    skillsConfig,
+			IsBuiltin: true,
+		}) {
 			if seenBuiltins[mount.CanonicalName] {
 				continue
 			}
@@ -77,7 +94,12 @@ func (a *AntigravityAdapter) DiscoverProject(ctx context.Context, projectRoot st
 	}
 	projectConfig := loadAntigravitySkillsJSON(filepath.Join(projectRoot, ".agents", "skills.json"))
 	mounts := make([]models.MountInstance, 0)
-	mounts = append(mounts, a.discoverSkillsDir(filepath.Join(projectRoot, ".agents", "skills"), models.PolicyScopeProject, projectRoot, projectConfig, false)...)
+	mounts = append(mounts, a.discoverSkillsDir(discoverAntigravitySkillsParams{
+		DirPath:     filepath.Join(projectRoot, ".agents", "skills"),
+		Scope:       models.PolicyScopeProject,
+		ProjectRoot: projectRoot,
+		Config:      projectConfig,
+	})...)
 	mounts = append(mounts, a.discoverPromptsDir(filepath.Join(projectRoot, ".agents", "workflows"), models.PolicyScopeProject, projectRoot)...)
 	mounts = append(mounts, a.discoverPromptsDir(filepath.Join(projectRoot, ".agents", "commands"), models.PolicyScopeProject, projectRoot)...)
 	for _, docName := range []string{"GEMINI.md", "AGENTS.md"} {
@@ -159,21 +181,21 @@ type antigravitySkillsConfig struct {
 }
 
 func loadAntigravitySkillsJSON(filePath string) antigravitySkillsConfig {
-	cfg := antigravitySkillsConfig{
+	config := antigravitySkillsConfig{
 		excludedByParent: make(map[string]map[string]bool),
 		includedByParent: make(map[string]map[string]bool),
 		topLevelExcluded: make(map[string]bool),
 	}
 	raw, err := readJSONObject(filePath)
 	if err != nil {
-		return cfg
+		return config
 	}
 	for _, name := range toStringSlice(raw["exclude"]) {
-		cfg.topLevelExcluded[name] = true
+		config.topLevelExcluded[name] = true
 	}
 	entries, ok := raw["entries"].([]any)
 	if !ok {
-		return cfg
+		return config
 	}
 	for _, rawEntry := range entries {
 		entryMap, ok := rawEntry.(map[string]any)
@@ -186,61 +208,61 @@ func loadAntigravitySkillsJSON(filePath string) antigravitySkillsConfig {
 		}
 		cleanParent := filepath.Clean(parentPath)
 		for _, name := range toStringSlice(entryMap["exclude"]) {
-			if cfg.excludedByParent[cleanParent] == nil {
-				cfg.excludedByParent[cleanParent] = make(map[string]bool)
+			if config.excludedByParent[cleanParent] == nil {
+				config.excludedByParent[cleanParent] = make(map[string]bool)
 			}
-			cfg.excludedByParent[cleanParent][name] = true
+			config.excludedByParent[cleanParent][name] = true
 		}
 		for _, name := range toStringSlice(entryMap["include_only"]) {
-			if cfg.includedByParent[cleanParent] == nil {
-				cfg.includedByParent[cleanParent] = make(map[string]bool)
+			if config.includedByParent[cleanParent] == nil {
+				config.includedByParent[cleanParent] = make(map[string]bool)
 			}
-			cfg.includedByParent[cleanParent][name] = true
+			config.includedByParent[cleanParent][name] = true
 		}
 	}
-	return cfg
+	return config
 }
 
-func (a *AntigravityAdapter) discoverSkillsDir(dirPath string, scope models.PolicyScope, projectRoot string, cfg antigravitySkillsConfig, isBuiltin bool) []models.MountInstance {
-	entries, err := os.ReadDir(dirPath)
+func (a *AntigravityAdapter) discoverSkillsDir(params discoverAntigravitySkillsParams) []models.MountInstance {
+	entries, err := os.ReadDir(params.DirPath)
 	if err != nil {
 		return nil
 	}
-	cleanParent := filepath.Clean(dirPath)
+	cleanParent := filepath.Clean(params.DirPath)
 	mounts := make([]models.MountInstance, 0)
 	for _, entry := range entries {
-		mountPath := filepath.Join(dirPath, entry.Name())
-		realPath, isSymlink, isBroken := resolveRealPath(mountPath)
-		if !isBroken {
-			info, statErr := os.Stat(realPath)
+		mountPath := filepath.Join(params.DirPath, entry.Name())
+		resolved := resolveRealPath(mountPath)
+		if !resolved.IsBroken {
+			info, statErr := os.Stat(resolved.RealPath)
 			if statErr != nil || !info.IsDir() {
 				continue
 			}
 		}
 		mode := models.VisibilityModeAuto
-		if cfg.topLevelExcluded[entry.Name()] {
+		if params.Config.topLevelExcluded[entry.Name()] {
 			mode = models.VisibilityModeOff
 		}
-		if excluded := cfg.excludedByParent[cleanParent]; excluded != nil && excluded[entry.Name()] {
+		if excluded := params.Config.excludedByParent[cleanParent]; excluded != nil && excluded[entry.Name()] {
 			mode = models.VisibilityModeOff
 		}
-		if included := cfg.includedByParent[cleanParent]; len(included) > 0 && !included[entry.Name()] {
+		if included := params.Config.includedByParent[cleanParent]; len(included) > 0 && !included[entry.Name()] {
 			mode = models.VisibilityModeOff
 		}
 		mounts = append(mounts, models.MountInstance{
-			ID:            fmt.Sprintf("%s:%s:%s", models.HarnessAntigravity, scope, mountPath),
+			ID:            fmt.Sprintf("%s:%s:%s", models.HarnessAntigravity, params.Scope, mountPath),
 			CanonicalName: entry.Name(),
 			EntityKind:    models.EntityKindSkill,
 			HarnessID:     models.HarnessAntigravity,
-			Scope:         scope,
-			ProjectRoot:   projectRoot,
+			Scope:         params.Scope,
+			ProjectRoot:   params.ProjectRoot,
 			MountPath:     mountPath,
-			RealPath:      realPath,
-			IsSymlink:     isSymlink,
-			IsBroken:      isBroken,
-			IsBuiltin:     isBuiltin,
+			RealPath:      resolved.RealPath,
+			IsSymlink:     resolved.IsSymlink,
+			IsBroken:      resolved.IsBroken,
+			IsBuiltin:     params.IsBuiltin,
 			DetectedMode:  mode,
-			MountSHA256:   fileSHA256(filepath.Join(realPath, "SKILL.md")),
+			MountSHA256:   fileSHA256(filepath.Join(resolved.RealPath, "SKILL.md")),
 		})
 	}
 	return mounts
@@ -257,7 +279,7 @@ func (a *AntigravityAdapter) discoverPromptsDir(dirPath string, scope models.Pol
 			continue
 		}
 		mountPath := filepath.Join(dirPath, entry.Name())
-		realPath, isSymlink, isBroken := resolveRealPath(mountPath)
+		resolved := resolveRealPath(mountPath)
 		mounts = append(mounts, models.MountInstance{
 			ID:            fmt.Sprintf("%s:%s:%s", models.HarnessAntigravity, scope, mountPath),
 			CanonicalName: strings.TrimSuffix(entry.Name(), ".md"),
@@ -266,82 +288,126 @@ func (a *AntigravityAdapter) discoverPromptsDir(dirPath string, scope models.Pol
 			Scope:         scope,
 			ProjectRoot:   projectRoot,
 			MountPath:     mountPath,
-			RealPath:      realPath,
-			IsSymlink:     isSymlink,
-			IsBroken:      isBroken,
+			RealPath:      resolved.RealPath,
+			IsSymlink:     resolved.IsSymlink,
+			IsBroken:      resolved.IsBroken,
 			DetectedMode:  models.VisibilityModeAuto,
-			MountSHA256:   fileSHA256(realPath),
+			MountSHA256:   fileSHA256(resolved.RealPath),
 		})
 	}
 	return mounts
 }
 
+func (a *AntigravityAdapter) isSharedOrDefaultSkillsDir(parentDir string) bool {
+	cleanParent := filepath.Clean(parentDir)
+	sharedAgents := filepath.Clean(filepath.Join(a.homeDir, ".agents", "skills"))
+	globalGemini := filepath.Clean(filepath.Join(a.homeDir, ".gemini", "config", "skills"))
+	if cleanParent == sharedAgents || cleanParent == globalGemini {
+		return true
+	}
+	return filepath.Base(cleanParent) == "skills" && filepath.Base(filepath.Dir(cleanParent)) == ".agents"
+}
+
 func (a *AntigravityAdapter) syncGlobalSkillsJSON(items []SyncPolicyItem) error {
 	skillsJSONPath := filepath.Join(a.homeDir, ".gemini", "config", "skills.json")
-	type parentGroup struct {
-		includeOnly []string
-		exclude     []string
+	payload, err := readJSONObject(skillsJSONPath)
+	if err != nil {
+		return fmt.Errorf("syncGlobalSkillsJSON: %w", err)
 	}
-	groups := make(map[string]*parentGroup)
+	existingEntriesByPath := make(map[string]map[string]any)
+	orderedPaths := make([]string, 0)
+	if rawEntries, ok := payload["entries"].([]any); ok {
+		for _, rawEntry := range rawEntries {
+			entryMap, ok := rawEntry.(map[string]any)
+			if !ok {
+				continue
+			}
+			parentPath, _ := entryMap["path"].(string)
+			if parentPath == "" {
+				continue
+			}
+			cleanParent := filepath.Clean(parentPath)
+			if _, exists := existingEntriesByPath[cleanParent]; !exists {
+				orderedPaths = append(orderedPaths, cleanParent)
+			}
+			existingEntriesByPath[cleanParent] = entryMap
+		}
+	}
 	for _, item := range items {
 		skillDir := item.Entity.CanonicalPath
 		if filepath.Base(skillDir) == "SKILL.md" {
 			skillDir = filepath.Dir(skillDir)
 		}
 		parentDir := filepath.Clean(filepath.Dir(skillDir))
-		group, exists := groups[parentDir]
+		entryMap, exists := existingEntriesByPath[parentDir]
 		if !exists {
-			group = &parentGroup{}
-			groups[parentDir] = group
+			entryMap = map[string]any{
+				"path": parentDir,
+			}
+			existingEntriesByPath[parentDir] = entryMap
+			orderedPaths = append(orderedPaths, parentDir)
 		}
+		excluded := toStringSlice(entryMap["exclude"])
+		included := toStringSlice(entryMap["include_only"])
+		isShared := a.isSharedOrDefaultSkillsDir(parentDir)
 		switch item.Mode {
 		case models.VisibilityModeOff:
-			group.exclude = append(group.exclude, item.Entity.CanonicalName)
+			excluded = addUniqueListEntry(excluded, item.Entity.CanonicalName)
+			included = removeListEntry(included, item.Entity.CanonicalName)
 		default:
-			group.includeOnly = append(group.includeOnly, item.Entity.CanonicalName)
+			excluded = removeListEntry(excluded, item.Entity.CanonicalName)
+			if !isShared {
+				included = addUniqueListEntry(included, item.Entity.CanonicalName)
+			}
+		}
+		if len(excluded) > 0 {
+			entryMap["exclude"] = uniqueSortedStrings(excluded)
+		} else {
+			delete(entryMap, "exclude")
+		}
+		if isShared {
+			delete(entryMap, "include_only")
+		} else {
+			if len(included) > 0 {
+				entryMap["include_only"] = uniqueSortedStrings(included)
+			} else {
+				delete(entryMap, "include_only")
+			}
 		}
 	}
-	parentPaths := make([]string, 0, len(groups))
-	for parentPath := range groups {
-		parentPaths = append(parentPaths, parentPath)
+	sort.Strings(orderedPaths)
+	entries := make([]map[string]any, 0, len(orderedPaths))
+	for _, parentPath := range orderedPaths {
+		entries = append(entries, existingEntriesByPath[parentPath])
 	}
-	sort.Strings(parentPaths)
-	entries := make([]map[string]any, 0, len(parentPaths))
-	for _, parentPath := range parentPaths {
-		group := groups[parentPath]
-		entry := map[string]any{
-			"path": parentPath,
-		}
-		if len(group.includeOnly) > 0 {
-			entry["include_only"] = uniqueSortedStrings(group.includeOnly)
-		}
-		if len(group.exclude) > 0 {
-			entry["exclude"] = uniqueSortedStrings(group.exclude)
-		}
-		entries = append(entries, entry)
-	}
-	payload := map[string]any{
-		"entries": entries,
-	}
+	payload["entries"] = entries
 	encoded, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return fmt.Errorf("syncGlobalSkillsJSON: %w", err)
 	}
 	encoded = append(encoded, '\n')
-	return writeFileAtomic(skillsJSONPath, encoded, 0o644)
+	if err := writeFileAtomic(skillsJSONPath, encoded, 0o644); err != nil {
+		return fmt.Errorf("syncGlobalSkillsJSON: %w", err)
+	}
+	return nil
 }
 
 func (a *AntigravityAdapter) syncProjectSkillsJSON(projectRoot string, items []SyncPolicyItem) error {
-	excluded := make([]string, 0)
+	skillsJSONPath := filepath.Join(projectRoot, ".agents", "skills.json")
+	payload, err := readJSONObject(skillsJSONPath)
+	if err != nil {
+		return fmt.Errorf("syncProjectSkillsJSON: %w", err)
+	}
+	excluded := toStringSlice(payload["exclude"])
 	for _, item := range items {
-		if item.Mode == models.VisibilityModeOff {
-			excluded = append(excluded, item.Entity.CanonicalName)
+		switch item.Mode {
+		case models.VisibilityModeOff:
+			excluded = addUniqueListEntry(excluded, item.Entity.CanonicalName)
+		default:
+			excluded = removeListEntry(excluded, item.Entity.CanonicalName)
 		}
 	}
-	skillsJSONPath := filepath.Join(projectRoot, ".agents", "skills.json")
-	payload := map[string]any{
-		"exclude": uniqueSortedStrings(excluded),
-	}
+	payload["exclude"] = uniqueSortedStrings(excluded)
 	encoded, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return fmt.Errorf("syncProjectSkillsJSON: %w", err)
@@ -350,7 +416,10 @@ func (a *AntigravityAdapter) syncProjectSkillsJSON(projectRoot string, items []S
 	if err := writeFileAtomic(skillsJSONPath, encoded, 0o644); err != nil {
 		return fmt.Errorf("syncProjectSkillsJSON: %w", err)
 	}
-	return ensureGitInfoExclude(projectRoot, ".agents/skills.json")
+	if err := ensureGitInfoExclude(projectRoot, ".agents/skills.json"); err != nil {
+		return fmt.Errorf("syncProjectSkillsJSON: %w", err)
+	}
+	return nil
 }
 
 func ensureGitInfoExclude(projectRoot, pattern string) error {
@@ -376,7 +445,10 @@ func ensureGitInfoExclude(projectRoot, pattern string) error {
 	}
 	updated.WriteString(pattern)
 	updated.WriteString("\n")
-	return writeFileAtomic(excludePath, []byte(updated.String()), 0o644)
+	if err := writeFileAtomic(excludePath, []byte(updated.String()), 0o644); err != nil {
+		return fmt.Errorf("ensureGitInfoExclude: %w", err)
+	}
+	return nil
 }
 
 func resolveGitCommonDir(projectRoot string) (string, error) {
@@ -405,9 +477,9 @@ func resolveGitCommonDir(projectRoot string) (string, error) {
 	if err != nil {
 		return gitDir, nil
 	}
-	commonRel := strings.TrimSpace(string(commonRaw))
-	if filepath.IsAbs(commonRel) {
-		return commonRel, nil
+	commonRelativePath := strings.TrimSpace(string(commonRaw))
+	if filepath.IsAbs(commonRelativePath) {
+		return commonRelativePath, nil
 	}
-	return filepath.Clean(filepath.Join(gitDir, commonRel)), nil
+	return filepath.Clean(filepath.Join(gitDir, commonRelativePath)), nil
 }

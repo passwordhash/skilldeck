@@ -1,11 +1,13 @@
 package harnesses
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 
+	"github.com/BurntSushi/toml"
 	"github.com/passwordhash/skilldeck/internal/catalog/models"
 	"gopkg.in/yaml.v3"
 )
@@ -27,7 +29,10 @@ func (c *DefaultConverter) CanConvert(kind models.EntityKind, target models.Harn
 	}
 }
 
-func (c *DefaultConverter) Convert(entity models.Entity, target models.HarnessID) ([]byte, string, error) {
+func (c *DefaultConverter) Convert(ctx context.Context, entity models.Entity, target models.HarnessID) ([]byte, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", fmt.Errorf("Convert: %w", err)
+	}
 	if !c.CanConvert(entity.Kind, target) {
 		return nil, "", fmt.Errorf("Convert: %w: %s -> %s", models.ErrUnsupportedMode, entity.Kind, target)
 	}
@@ -49,16 +54,22 @@ type agentFrontmatter struct {
 	Skills      []string `yaml:"skills"`
 }
 
+type codexAgentTOML struct {
+	Name                  string `toml:"name"`
+	Description           string `toml:"description"`
+	DeveloperInstructions string `toml:"developer_instructions"`
+}
+
 func convertMarkdownAgentToCodexTOML(entity models.Entity, raw string) ([]byte, string, error) {
-	frontmatterRaw, body, hasFrontmatter := splitFrontmatter(raw)
+	split := splitFrontmatter(raw)
 	meta := agentFrontmatter{
 		Name:        entity.CanonicalName,
 		Description: entity.Description,
 		Skills:      entity.Frontmatter.Skills,
 	}
-	if hasFrontmatter && strings.TrimSpace(frontmatterRaw) != "" {
+	if split.HasFrontmatter && strings.TrimSpace(split.Frontmatter) != "" {
 		var parsed agentFrontmatter
-		if err := yaml.Unmarshal([]byte(frontmatterRaw), &parsed); err != nil {
+		if err := yaml.Unmarshal([]byte(split.Frontmatter), &parsed); err != nil {
 			return nil, "", fmt.Errorf("convertMarkdownAgentToCodexTOML: %w", err)
 		}
 		if parsed.Name != "" {
@@ -77,17 +88,15 @@ func convertMarkdownAgentToCodexTOML(entity models.Entity, raw string) ([]byte, 
 		instructions.WriteString(strings.Join(meta.Skills, ", "))
 		instructions.WriteString("\n\n")
 	}
-	instructions.WriteString(strings.TrimSpace(body))
-	escapedInstructions := strings.ReplaceAll(instructions.String(), `"""`, `\"\"\"`)
-	var out strings.Builder
-	out.WriteString("name = ")
-	out.WriteString(strconv.Quote(meta.Name))
-	out.WriteString("\n")
-	out.WriteString("description = ")
-	out.WriteString(strconv.Quote(meta.Description))
-	out.WriteString("\n")
-	out.WriteString("developer_instructions = \"\"\"\n")
-	out.WriteString(escapedInstructions)
-	out.WriteString("\n\"\"\"\n")
-	return []byte(out.String()), entity.CanonicalName + ".toml", nil
+	instructions.WriteString(strings.TrimSpace(split.Body))
+	payload := codexAgentTOML{
+		Name:                  meta.Name,
+		Description:           meta.Description,
+		DeveloperInstructions: instructions.String(),
+	}
+	var buffer bytes.Buffer
+	if err := toml.NewEncoder(&buffer).Encode(payload); err != nil {
+		return nil, "", fmt.Errorf("convertMarkdownAgentToCodexTOML: %w", err)
+	}
+	return buffer.Bytes(), entity.CanonicalName + ".toml", nil
 }

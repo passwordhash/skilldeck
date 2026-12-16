@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/passwordhash/skilldeck/internal/catalog/models"
+	"gopkg.in/yaml.v3"
 )
 
 func TestPiAdapterSyncPolicies(t *testing.T) {
@@ -121,7 +123,7 @@ func TestPiAdapterSyncPolicies(t *testing.T) {
 			if hasFrontmatterBool(filepath.Join(skillDir, "SKILL.md"), "disable-model-invocation") {
 				t.Fatalf("source SKILL.md was mutated")
 			}
-			state := adapter.loadSettingsState()
+			state := adapter.loadSettingsState("")
 			if state.disabledAgents["reviewer"] != tt.wantAgentDisabled {
 				t.Fatalf("agent disabled = %v, want %v", state.disabledAgents["reviewer"], tt.wantAgentDisabled)
 			}
@@ -376,7 +378,7 @@ func TestDirectoryAdapterLoadAndSync(t *testing.T) {
 				"manual_frontmatter_flag: disable-model-invocation",
 			}, "\n")+"\n")
 
-			adapters, err := LoadDirectoryAdapters(configDir, homeDir)
+			adapters, err := LoadDirectoryAdapters(context.Background(), configDir, homeDir)
 			if err != nil {
 				t.Fatalf("LoadDirectoryAdapters failed: %v", err)
 			}
@@ -457,7 +459,12 @@ func TestBackupManagerCreateAndRestore(t *testing.T) {
 				}
 			}
 
-			record, err := manager.CreateBackup(context.Background(), models.IssueSplitBrainDrift, "backup test", targetPath, map[string]string{"source": "test"})
+			record, err := manager.CreateBackup(context.Background(), CreateBackupParams{
+				IssueKind:  models.IssueSplitBrainDrift,
+				Summary:    "backup test",
+				TargetPath: targetPath,
+				Meta:       map[string]string{"source": "test"},
+			})
 			if err != nil {
 				t.Fatalf("CreateBackup failed: %v", err)
 			}
@@ -491,17 +498,325 @@ func TestBackupManagerCreateAndRestore(t *testing.T) {
 }
 
 func TestScanSessionActivations(t *testing.T) {
+	tests := []struct {
+		name         string
+		line         string
+		wantSlug     string
+		wantKind     models.EntityKind
+		wantExplicit bool
+	}{
+		{
+			name:         "top-level skill activation",
+			line:         `{"skill":"go-standards","explicit":true,"cwd":"/tmp/app"}`,
+			wantSlug:     "go-standards",
+			wantKind:     models.EntityKindSkill,
+			wantExplicit: true,
+		},
+		{
+			name:         "skilldeck prompt custom entry with slug",
+			line:         `{"type":"custom","customType":"skilldeck:prompt","data":{"slug":"plan-review","name":"plan-review","prompt":"plan-review","raw":"/plan-review foo","explicit":true}}`,
+			wantSlug:     "plan-review",
+			wantKind:     models.EntityKindPrompt,
+			wantExplicit: true,
+		},
+		{
+			name:         "skilldeck prompt custom entry with raw fallback",
+			line:         `{"type":"custom","customType":"skilldeck:prompt","data":{"raw":"/ship-it --dry-run"}}`,
+			wantSlug:     "ship-it",
+			wantKind:     models.EntityKindPrompt,
+			wantExplicit: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			homeDir := t.TempDir()
+			sessionFile := filepath.Join(homeDir, ".pi", "agent", "sessions", "2026", "s1.jsonl")
+			mustWriteFile(t, sessionFile, tt.line+"\n")
+
+			adapter := NewPiAdapter(homeDir)
+			activations, err := adapter.ScanSessionActivations(context.Background(), time.Now().Add(-time.Hour))
+			if err != nil {
+				t.Fatalf("ScanSessionActivations failed: %v", err)
+			}
+			if len(activations) != 1 {
+				t.Fatalf("len(activations) = %d, want 1 (%#v)", len(activations), activations)
+			}
+			got := activations[0]
+			if got.EntitySlug != tt.wantSlug || got.EntityKind != tt.wantKind || got.Explicit != tt.wantExplicit {
+				t.Fatalf("got = %#v, want slug=%q kind=%q explicit=%v", got, tt.wantSlug, tt.wantKind, tt.wantExplicit)
+			}
+		})
+	}
+}
+
+func TestAntigravitySkillsJSONPreservesSiblings(t *testing.T) {
+	tests := []struct {
+		name           string
+		mode           models.VisibilityMode
+		wantTargetOff  bool
+		wantSiblingOff bool
+	}{
+		{
+			name:           "auto on shared dir does not emit include_only or disable sibling",
+			mode:           models.VisibilityModeAuto,
+			wantTargetOff:  false,
+			wantSiblingOff: false,
+		},
+		{
+			name:           "off on shared dir only excludes target skill",
+			mode:           models.VisibilityModeOff,
+			wantTargetOff:  true,
+			wantSiblingOff: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			homeDir := t.TempDir()
+			skillsDir := filepath.Join(homeDir, ".agents", "skills")
+			targetSkill := filepath.Join(skillsDir, "alpha-skill")
+			siblingSkill := filepath.Join(skillsDir, "beta-skill")
+			mustWriteFile(t, filepath.Join(targetSkill, "SKILL.md"), "---\nname: alpha-skill\n---\nAlpha\n")
+			mustWriteFile(t, filepath.Join(siblingSkill, "SKILL.md"), "---\nname: beta-skill\n---\nBeta\n")
+
+			globalJSONPath := filepath.Join(homeDir, ".gemini", "config", "skills.json")
+			mustWriteJSON(t, globalJSONPath, map[string]any{
+				"inherits": true,
+				"entries": []map[string]any{
+					{"path": "/custom/external/skills", "include_only": []string{"ext-skill"}},
+				},
+			})
+
+			adapter := NewAntigravityAdapter(homeDir)
+			err := adapter.SyncPolicies(context.Background(), SyncPoliciesParams{
+				Items: []SyncPolicyItem{
+					{
+						Entity: models.Entity{
+							ID:            "alpha",
+							Kind:          models.EntityKindSkill,
+							CanonicalName: "alpha-skill",
+							CanonicalPath: targetSkill,
+						},
+						Scope: models.PolicyScopeGlobal,
+						Mode:  tt.mode,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("SyncPolicies failed: %v", err)
+			}
+
+			updated, err := readJSONObject(globalJSONPath)
+			if err != nil {
+				t.Fatalf("readJSONObject failed: %v", err)
+			}
+			if updated["inherits"] != true {
+				t.Fatalf("inherits was not preserved: %#v", updated)
+			}
+			config := loadAntigravitySkillsJSON(globalJSONPath)
+			cleanShared := filepath.Clean(skillsDir)
+			if len(config.includedByParent[cleanShared]) > 0 {
+				t.Fatalf("shared dir must not have include_only, got %#v", config.includedByParent[cleanShared])
+			}
+			if config.excludedByParent[cleanShared]["alpha-skill"] != tt.wantTargetOff {
+				t.Fatalf("alpha-skill excluded = %v, want %v", config.excludedByParent[cleanShared]["alpha-skill"], tt.wantTargetOff)
+			}
+			if config.excludedByParent[cleanShared]["beta-skill"] != tt.wantSiblingOff {
+				t.Fatalf("beta-skill excluded = %v, want %v", config.excludedByParent[cleanShared]["beta-skill"], tt.wantSiblingOff)
+			}
+			if !config.includedByParent[filepath.Clean("/custom/external/skills")]["ext-skill"] {
+				t.Fatalf("unrelated external entry was not preserved")
+			}
+		})
+	}
+}
+
+func TestCodexAdapterPreservesUserTOMLAgentAndConfig(t *testing.T) {
 	homeDir := t.TempDir()
-	sessionFile := filepath.Join(homeDir, ".pi", "agent", "sessions", "2026", "s1.jsonl")
-	mustWriteFile(t, sessionFile, "{\"skill\":\"go-standards\",\"explicit\":true,\"cwd\":\"/tmp/app\"}\n")
+	projectionRoot := filepath.Join(t.TempDir(), "projections")
+	codexDir := filepath.Join(homeDir, ".codex")
+	agentTOML := filepath.Join(codexDir, "agents", "native-agent.toml")
+	originalBody := "name = \"native-agent\"\ndescription = \"user authored\"\n"
+	mustWriteFile(t, agentTOML, originalBody)
+
+	configPath := filepath.Join(codexDir, "config.toml")
+	userConfig := "[[skills.config]]\npath = \"/user/manual/skill/SKILL.md\"\nenabled = false\n"
+	mustWriteFile(t, configPath, userConfig)
+
+	adapter := NewCodexAdapter(homeDir, NewDefaultConverter())
+	agentEntity := models.Entity{
+		ID:            "native-agent",
+		Kind:          models.EntityKindAgent,
+		CanonicalName: "native-agent",
+		CanonicalPath: agentTOML,
+	}
+	err := adapter.SyncPolicies(context.Background(), SyncPoliciesParams{
+		ProjectionRoot: projectionRoot,
+		Items: []SyncPolicyItem{
+			{Entity: agentEntity, Scope: models.PolicyScopeGlobal, Mode: models.VisibilityModeOff},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SyncPolicies off failed: %v", err)
+	}
+	if pathExists(agentTOML) {
+		t.Fatalf("expected native-agent.toml to be moved out of active agents dir on off")
+	}
+	disabledBackup := filepath.Join(projectionRoot, "codex", "disabled-agents", "native-agent.toml")
+	if !pathExists(disabledBackup) {
+		t.Fatalf("expected native-agent.toml to be preserved in disabled-agents")
+	}
+	configBytes, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("ReadFile config.toml failed: %v", err)
+	}
+	if strings.Count(string(configBytes), "/user/manual/skill/SKILL.md") != 1 {
+		t.Fatalf("user [[skills.config]] was duplicated:\n%s", string(configBytes))
+	}
+
+	err = adapter.SyncPolicies(context.Background(), SyncPoliciesParams{
+		ProjectionRoot: projectionRoot,
+		Items: []SyncPolicyItem{
+			{Entity: agentEntity, Scope: models.PolicyScopeGlobal, Mode: models.VisibilityModeAuto},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SyncPolicies auto failed: %v", err)
+	}
+	restored, err := os.ReadFile(agentTOML)
+	if err != nil || string(restored) != originalBody {
+		t.Fatalf("restored native agent = %q, err = %v", string(restored), err)
+	}
+}
+
+func TestConverterCodexTOMLRoundTrip(t *testing.T) {
+	homeDir := t.TempDir()
+	agentPath := filepath.Join(homeDir, "tricky.md")
+	body := "Use path C:\\Users\\dev\\skills and regex \\d+ with triple quotes \"\"\"inside\"\"\" body."
+	mustWriteFile(t, agentPath, "---\nname: tricky\ndescription: \"Handle \\\\ and quotes\"\n---\n"+body+"\n")
+
+	converter := NewDefaultConverter()
+	encoded, fileName, err := converter.Convert(context.Background(), models.Entity{
+		Kind:          models.EntityKindAgent,
+		CanonicalName: "tricky",
+		CanonicalPath: agentPath,
+	}, models.HarnessCodex)
+	if err != nil {
+		t.Fatalf("Convert failed: %v", err)
+	}
+	if fileName != "tricky.toml" {
+		t.Fatalf("fileName = %q, want tricky.toml", fileName)
+	}
+	var decoded codexAgentTOML
+	if _, err := toml.Decode(string(encoded), &decoded); err != nil {
+		t.Fatalf("toml.Decode failed: %v\n%s", err, string(encoded))
+	}
+	if decoded.Name != "tricky" || decoded.DeveloperInstructions != body {
+		t.Fatalf("decoded = %#v, want body %q", decoded, body)
+	}
+}
+
+func TestPiAdapterTransitionsAndProjectScope(t *testing.T) {
+	homeDir := t.TempDir()
+	projectionRoot := filepath.Join(t.TempDir(), "projections")
+	projectRoot := filepath.Join(t.TempDir(), "repo")
+	mustMkdirAll(t, filepath.Join(homeDir, ".pi", "agent"))
+	mustMkdirAll(t, projectRoot)
+	runGit(t, projectRoot, "init")
+
+	externalSkill := filepath.Join(homeDir, "external-skills", "ext-one")
+	mustWriteFile(t, filepath.Join(externalSkill, "SKILL.md"), "---\nname: ext-one\n---\nExt\n")
+	mustWriteJSON(t, filepath.Join(homeDir, ".pi", "agent", "skill-gate.json"), map[string]any{
+		"disabled": []string{"ext-one"},
+	})
+
+	projectSkill := filepath.Join(projectRoot, ".agents", "skills", "proj-skill")
+	mustWriteFile(t, filepath.Join(projectSkill, "SKILL.md"), "---\nname: proj-skill\n---\nProj\n")
 
 	adapter := NewPiAdapter(homeDir)
-	activations, err := adapter.ScanSessionActivations(context.Background(), time.Now().Add(-time.Hour))
-	if err != nil {
-		t.Fatalf("ScanSessionActivations failed: %v", err)
+	entity := models.Entity{
+		ID:            "ext-1",
+		Kind:          models.EntityKindSkill,
+		CanonicalName: "ext-one",
+		CanonicalPath: externalSkill,
 	}
-	if len(activations) != 1 || activations[0].EntitySlug != "go-standards" || !activations[0].Explicit {
-		t.Fatalf("unexpected activations: %#v", activations)
+	if err := adapter.SyncPolicies(context.Background(), SyncPoliciesParams{
+		ProjectionRoot: projectionRoot,
+		Items:          []SyncPolicyItem{{Entity: entity, Scope: models.PolicyScopeGlobal, Mode: models.VisibilityModeAuto}},
+	}); err != nil {
+		t.Fatalf("SyncPolicies auto failed: %v", err)
+	}
+	piMount := filepath.Join(homeDir, ".pi", "agent", "skills", "ext-one")
+	if !pathExists(piMount) {
+		t.Fatalf("expected symlink at %s after auto", piMount)
+	}
+	bridgePath := filepath.Join(homeDir, ".pi", "agent", "extensions", "skilldeck-bridge.ts")
+	if !pathExists(bridgePath) {
+		t.Fatalf("expected skilldeck-bridge.ts to be installed at %s", bridgePath)
+	}
+	state := adapter.loadSettingsState("")
+	if state.skillGateDisable["ext-one"] {
+		t.Fatalf("expected ext-one to be removed from skill-gate.json on auto")
+	}
+
+	if err := adapter.SyncPolicies(context.Background(), SyncPoliciesParams{
+		ProjectionRoot: projectionRoot,
+		Items: []SyncPolicyItem{
+			{Entity: entity, Scope: models.PolicyScopeGlobal, Mode: models.VisibilityModeManual},
+			{
+				Entity: models.Entity{
+					ID:            "proj-1",
+					Kind:          models.EntityKindSkill,
+					CanonicalName: "proj-skill",
+					CanonicalPath: projectSkill,
+				},
+				Scope:       models.PolicyScopeProject,
+				ProjectRoot: projectRoot,
+				Mode:        models.VisibilityModeOff,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SyncPolicies manual+project failed: %v", err)
+	}
+	if _, err := os.Lstat(piMount); !os.IsNotExist(err) {
+		t.Fatalf("expected stale symlink %s to be removed on auto->manual", piMount)
+	}
+	projectSettingsPath := filepath.Join(projectRoot, ".pi", "settings.json")
+	if !pathExists(projectSettingsPath) {
+		t.Fatalf("expected project .pi/settings.json to exist")
+	}
+}
+
+func TestProjectionCodexOpenAIYAMLMerge(t *testing.T) {
+	sourceSkill := filepath.Join(t.TempDir(), "my-skill")
+	mustWriteFile(t, filepath.Join(sourceSkill, "SKILL.md"), "---\nname: my-skill\n---\nHello\n")
+	mustWriteFile(t, filepath.Join(sourceSkill, "agents", "openai.yaml"), "interface:\n  display_name: My Skill\n")
+	mustWriteFile(t, filepath.Join(sourceSkill, "agents", "helper.txt"), "helper\n")
+
+	projectionRoot := filepath.Join(t.TempDir(), "projections")
+	manager := NewProjectionManager(projectionRoot)
+	created, err := manager.EnsureCodexManualSkill(context.Background(), filepath.Join(projectionRoot, "codex", "skills"), models.Entity{
+		CanonicalName: "my-skill",
+		CanonicalPath: sourceSkill,
+	})
+	if err != nil {
+		t.Fatalf("EnsureCodexManualSkill failed: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(created, "agents", "openai.yaml"))
+	if err != nil {
+		t.Fatalf("ReadFile openai.yaml failed: %v", err)
+	}
+	var parsed map[string]any
+	if err := yaml.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("yaml.Unmarshal failed: %v", err)
+	}
+	iface, ok := parsed["interface"].(map[string]any)
+	if !ok || iface["display_name"] != "My Skill" {
+		t.Fatalf("interface.display_name was not preserved: %#v", parsed)
+	}
+	if !pathExists(filepath.Join(created, "agents", "helper.txt")) {
+		t.Fatalf("expected sibling agents/helper.txt to be symlinked")
 	}
 }
 
