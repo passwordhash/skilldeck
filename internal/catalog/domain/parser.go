@@ -37,41 +37,42 @@ func SplitMarkdownBlocks(body string, bodyStartLine int) []models.MarkdownBlock 
 
 	var segments []rawSegment
 	currentHeading := ""
-	var buf []string
-	segStart := 0
+	var buffer []string
+	segmentStart := 0
 
 	flush := func(endLine int) {
-		if len(buf) == 0 {
+		if len(buffer) == 0 {
 			return
 		}
-		text := strings.TrimSpace(strings.Join(buf, "\n"))
+		text := strings.TrimSpace(strings.Join(buffer, "\n"))
 		if text != "" {
 			segments = append(segments, rawSegment{
-				lineStart: segStart,
+				lineStart: segmentStart,
 				lineEnd:   endLine,
 				heading:   currentHeading,
 				text:      text,
 			})
 		}
-		buf = nil
-		segStart = 0
+		buffer = nil
+		segmentStart = 0
 	}
 
 	for index, line := range lines {
-		lineNum := bodyStartLine + index
+		lineNumber := bodyStartLine + index
 		trimmed := strings.TrimSpace(line)
 
 		if trimmed == "" {
-			flush(lineNum - 1)
+			flush(lineNumber - 1)
 			continue
 		}
 
-		if headingText, ok := parseHeadingLine(trimmed); ok {
-			flush(lineNum - 1)
-			currentHeading = headingText
+		heading := parseHeadingLine(trimmed)
+		if heading.found {
+			flush(lineNumber - 1)
+			currentHeading = heading.text
 			segments = append(segments, rawSegment{
-				lineStart: lineNum,
-				lineEnd:   lineNum,
+				lineStart: lineNumber,
+				lineEnd:   lineNumber,
 				heading:   currentHeading,
 				text:      trimmed,
 				isHeading: true,
@@ -79,10 +80,10 @@ func SplitMarkdownBlocks(body string, bodyStartLine int) []models.MarkdownBlock 
 			continue
 		}
 
-		if len(buf) == 0 {
-			segStart = lineNum
+		if len(buffer) == 0 {
+			segmentStart = lineNumber
 		}
-		buf = append(buf, line)
+		buffer = append(buffer, line)
 	}
 	flush(bodyStartLine + len(lines) - 1)
 
@@ -91,51 +92,75 @@ func SplitMarkdownBlocks(body string, bodyStartLine int) []models.MarkdownBlock 
 	}
 
 	var blocks []models.MarkdownBlock
-	var acc rawSegment
-	hasAcc := false
+	var accumulator rawSegment
+	hasAccumulator := false
 
 	emit := func() {
-		if !hasAcc {
+		if !hasAccumulator {
 			return
 		}
 		blocks = append(blocks, models.MarkdownBlock{
 			ID:        fmt.Sprintf("B%d", len(blocks)+1),
-			LineStart: acc.lineStart,
-			LineEnd:   acc.lineEnd,
-			Heading:   acc.heading,
-			Text:      acc.text,
+			LineStart: accumulator.lineStart,
+			LineEnd:   accumulator.lineEnd,
+			Heading:   accumulator.heading,
+			Text:      accumulator.text,
 		})
-		hasAcc = false
+		hasAccumulator = false
 	}
 
-	for _, seg := range segments {
-		if !hasAcc {
-			acc = seg
-			hasAcc = true
+	for _, segment := range segments {
+		if !hasAccumulator {
+			accumulator = segment
+			hasAccumulator = true
 			continue
 		}
 
-		sameHeading := acc.heading == seg.heading
-		combinedLen := len(acc.text) + 2 + len(seg.text)
-		shouldMerge := sameHeading && !seg.isHeading && (acc.isHeading || combinedLen <= 400)
+		sameHeading := accumulator.heading == segment.heading
+		combinedLength := len(accumulator.text) + 2 + len(segment.text)
+		shouldMerge := sameHeading && !segment.isHeading && (accumulator.isHeading || combinedLength <= 400)
 
 		if shouldMerge {
-			acc.text = acc.text + "\n\n" + seg.text
-			acc.lineEnd = seg.lineEnd
-			acc.isHeading = false
+			accumulator.text = accumulator.text + "\n\n" + segment.text
+			accumulator.lineEnd = segment.lineEnd
+			accumulator.isHeading = false
 			continue
 		}
 
 		emit()
-		acc = seg
-		hasAcc = true
+		accumulator = segment
+		hasAccumulator = true
 	}
 	emit()
 
 	return blocks
 }
 
-func ParseDocument(kind models.EntityKind, raw string) (models.FrontmatterMeta, string, []models.MarkdownBlock, error) {
+type ParsedDocument struct {
+	Frontmatter models.FrontmatterMeta
+	Body        string
+	Blocks      []models.MarkdownBlock
+}
+
+type OpenAIYAMLMeta struct {
+	AllowImplicitInvocation *bool
+	DisplayName             string
+	ShortDescription        string
+}
+
+type headingParseResult struct {
+	text  string
+	found bool
+}
+
+type delimitedFrontmatterResult struct {
+	frontmatterText string
+	body            string
+	bodyStartLine   int
+	found           bool
+}
+
+func ParseDocument(kind models.EntityKind, raw string) (ParsedDocument, error) {
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
 	rawFields := map[string]any{}
 	body := normalized
@@ -143,22 +168,22 @@ func ParseDocument(kind models.EntityKind, raw string) (models.FrontmatterMeta, 
 
 	switch {
 	case strings.HasPrefix(normalized, "---\n") || normalized == "---":
-		fmText, rest, restStartLine, ok := splitDelimitedFrontmatter(normalized, "---")
-		if ok {
-			if err := yaml.Unmarshal([]byte(fmText), &rawFields); err != nil {
-				return models.FrontmatterMeta{}, "", nil, fmt.Errorf("ParseDocument: yaml frontmatter: %w", err)
+		split := splitDelimitedFrontmatter(normalized, "---")
+		if split.found {
+			if err := yaml.Unmarshal([]byte(split.frontmatterText), &rawFields); err != nil {
+				return ParsedDocument{}, fmt.Errorf("ParseDocument: yaml frontmatter: %w", err)
 			}
-			body = rest
-			bodyStartLine = restStartLine
+			body = split.body
+			bodyStartLine = split.bodyStartLine
 		}
 	case strings.HasPrefix(normalized, "+++\n") || normalized == "+++":
-		fmText, rest, restStartLine, ok := splitDelimitedFrontmatter(normalized, "+++")
-		if ok {
-			if err := toml.Unmarshal([]byte(fmText), &rawFields); err != nil {
-				return models.FrontmatterMeta{}, "", nil, fmt.Errorf("ParseDocument: toml frontmatter: %w", err)
+		split := splitDelimitedFrontmatter(normalized, "+++")
+		if split.found {
+			if err := toml.Unmarshal([]byte(split.frontmatterText), &rawFields); err != nil {
+				return ParsedDocument{}, fmt.Errorf("ParseDocument: toml frontmatter: %w", err)
 			}
-			body = rest
-			bodyStartLine = restStartLine
+			body = split.body
+			bodyStartLine = split.bodyStartLine
 		}
 	case kind == models.EntityKindAgent:
 		var parsed map[string]any
@@ -171,10 +196,14 @@ func ParseDocument(kind models.EntityKind, raw string) (models.FrontmatterMeta, 
 
 	meta := extractFrontmatterMeta(rawFields)
 	blocks := SplitMarkdownBlocks(body, bodyStartLine)
-	return meta, body, blocks, nil
+	return ParsedDocument{
+		Frontmatter: meta,
+		Body:        body,
+		Blocks:      blocks,
+	}, nil
 }
 
-func ParseOpenAIYAML(raw string) (*bool, string, string) {
+func ParseOpenAIYAML(raw string) (OpenAIYAMLMeta, error) {
 	type openAIYAMLDoc struct {
 		Policy struct {
 			AllowImplicitInvocation *bool `yaml:"allow_implicit_invocation"`
@@ -185,40 +214,58 @@ func ParseOpenAIYAML(raw string) (*bool, string, string) {
 		} `yaml:"interface"`
 	}
 
-	var doc openAIYAMLDoc
-	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
-		return nil, "", ""
+	var document openAIYAMLDoc
+	if err := yaml.Unmarshal([]byte(raw), &document); err != nil {
+		return OpenAIYAMLMeta{}, fmt.Errorf("ParseOpenAIYAML: %w", err)
 	}
-	return doc.Policy.AllowImplicitInvocation, strings.TrimSpace(doc.Interface.DisplayName), strings.TrimSpace(doc.Interface.ShortDescription)
+	return OpenAIYAMLMeta{
+		AllowImplicitInvocation: document.Policy.AllowImplicitInvocation,
+		DisplayName:             strings.TrimSpace(document.Interface.DisplayName),
+		ShortDescription:        strings.TrimSpace(document.Interface.ShortDescription),
+	}, nil
 }
 
-func parseHeadingLine(trimmed string) (string, bool) {
+func parseHeadingLine(trimmed string) headingParseResult {
 	if !strings.HasPrefix(trimmed, "#") {
-		return "", false
+		return headingParseResult{}
 	}
 	count := 0
 	for count < len(trimmed) && trimmed[count] == '#' {
 		count++
 	}
 	if count == 0 || count > 6 || count >= len(trimmed) || trimmed[count] != ' ' {
-		return "", false
+		return headingParseResult{}
 	}
-	return strings.TrimSpace(trimmed[count+1:]), true
+	return headingParseResult{
+		text:  strings.TrimSpace(trimmed[count+1:]),
+		found: true,
+	}
 }
 
-func splitDelimitedFrontmatter(text, delimiter string) (string, string, int, bool) {
+func splitDelimitedFrontmatter(text, delimiter string) delimitedFrontmatterResult {
 	lines := strings.Split(text, "\n")
 	if len(lines) < 2 || strings.TrimSpace(lines[0]) != delimiter {
-		return "", text, 1, false
+		return delimitedFrontmatterResult{
+			body:          text,
+			bodyStartLine: 1,
+		}
 	}
 	for index := 1; index < len(lines); index++ {
 		if strings.TrimSpace(lines[index]) == delimiter {
-			fmText := strings.Join(lines[1:index], "\n")
+			frontmatterText := strings.Join(lines[1:index], "\n")
 			rest := strings.Join(lines[index+1:], "\n")
-			return fmText, rest, index + 2, true
+			return delimitedFrontmatterResult{
+				frontmatterText: frontmatterText,
+				body:            rest,
+				bodyStartLine:   index + 2,
+				found:           true,
+			}
 		}
 	}
-	return "", text, 1, false
+	return delimitedFrontmatterResult{
+		body:          text,
+		bodyStartLine: 1,
+	}
 }
 
 func extractFrontmatterMeta(rawFields map[string]any) models.FrontmatterMeta {
@@ -234,29 +281,29 @@ func extractFrontmatterMeta(rawFields map[string]any) models.FrontmatterMeta {
 		ExcludeTools:           firstStringSliceFromMap(rawFields, "excludeTools", "exclude-tools", "exclude_tools"),
 		RawFields:              rawFields,
 	}
-	if compatRaw, ok := rawFields["compatibility"]; ok {
-		if compatMap, ok := compatRaw.(map[string]any); ok {
-			meta.Compatibility = compatMap
+	if compatibilityRaw, ok := rawFields["compatibility"]; ok {
+		if compatibilityMap, ok := compatibilityRaw.(map[string]any); ok {
+			meta.Compatibility = compatibilityMap
 		}
 	}
 	return meta
 }
 
 func stringFromMap(fields map[string]any, key string) string {
-	val, ok := fields[key]
-	if !ok || val == nil {
+	value, ok := fields[key]
+	if !ok || value == nil {
 		return ""
 	}
-	if str, ok := val.(string); ok {
-		return strings.TrimSpace(str)
+	if text, ok := value.(string); ok {
+		return strings.TrimSpace(text)
 	}
-	return strings.TrimSpace(fmt.Sprintf("%v", val))
+	return strings.TrimSpace(fmt.Sprintf("%v", value))
 }
 
 func firstStringFromMap(fields map[string]any, keys ...string) string {
 	for _, key := range keys {
-		if val := stringFromMap(fields, key); val != "" {
-			return val
+		if value := stringFromMap(fields, key); value != "" {
+			return value
 		}
 	}
 	return ""
@@ -264,12 +311,12 @@ func firstStringFromMap(fields map[string]any, keys ...string) string {
 
 func firstBoolFromMap(fields map[string]any, keys ...string) bool {
 	for _, key := range keys {
-		val, ok := fields[key]
-		if !ok || val == nil {
+		value, ok := fields[key]
+		if !ok || value == nil {
 			continue
 		}
-		if b, ok := val.(bool); ok {
-			return b
+		if flag, ok := value.(bool); ok {
+			return flag
 		}
 	}
 	return false
@@ -285,11 +332,11 @@ func firstStringSliceFromMap(fields map[string]any, keys ...string) []string {
 }
 
 func stringSliceFromMap(fields map[string]any, key string) []string {
-	val, ok := fields[key]
-	if !ok || val == nil {
+	value, ok := fields[key]
+	if !ok || value == nil {
 		return nil
 	}
-	switch typed := val.(type) {
+	switch typed := value.(type) {
 	case string:
 		parts := strings.Split(typed, ",")
 		var out []string

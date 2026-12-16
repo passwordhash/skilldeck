@@ -33,8 +33,14 @@ func DiagnoseCatalog(params DiagnoseParams) models.DoctorSummary {
 
 	var issues []models.DoctorIssue
 
-	_, brokenIssues := DetectBrokenEdges(params.Entities, params.Edges, params.Policies, params.Harnesses, params.ProjectRoot)
-	issues = append(issues, brokenIssues...)
+	brokenResult := DetectBrokenEdges(DetectBrokenEdgesParams{
+		Entities:    params.Entities,
+		Edges:       params.Edges,
+		Policies:    params.Policies,
+		Harnesses:   params.Harnesses,
+		ProjectRoot: params.ProjectRoot,
+	})
+	issues = append(issues, brokenResult.Issues...)
 
 	for _, collision := range params.Collisions {
 		if collision.Probability < 0.65 {
@@ -99,7 +105,7 @@ func DiagnoseCatalog(params DiagnoseParams) models.DoctorSummary {
 			})
 		}
 
-		if dupPath := findDuplicateGlobalMount(entityMounts); dupPath != "" {
+		if duplicatePath := findDuplicateGlobalMount(entityMounts); duplicatePath != "" {
 			issues = append(issues, models.DoctorIssue{
 				ID:               fmt.Sprintf("duplicate_mount:%s", entity.ID),
 				Kind:             models.IssueDuplicateMount,
@@ -108,7 +114,7 @@ func DiagnoseCatalog(params DiagnoseParams) models.DoctorSummary {
 				Detail:           "entity is mounted in both .agents/skills and .pi/agent/skills",
 				EntityID:         entity.ID,
 				EntityName:       entity.CanonicalName,
-				TargetPath:       dupPath,
+				TargetPath:       duplicatePath,
 				CanonicalPath:    entity.CanonicalPath,
 				SuggestedActions: []models.FixAction{models.FixActionDedupMount},
 			})

@@ -41,9 +41,9 @@ func EvaluateCompatibility(entity models.Entity, descriptors []models.HarnessDes
 			continue
 		}
 
-		supported, unsupported := partitionFieldsForHarness(descriptor.ID, presentFields)
-		report.SupportedFields = supported
-		report.UnsupportedFields = unsupported
+		partition := partitionFieldsForHarness(descriptor.ID, presentFields)
+		report.SupportedFields = partition.supported
+		report.UnsupportedFields = partition.unsupported
 
 		if entity.Frontmatter.DisableModelInvocation {
 			if !supportsVisibilityMode(descriptor.SupportedModes[entity.Kind], models.VisibilityModeManual) {
@@ -56,9 +56,9 @@ func EvaluateCompatibility(entity models.Entity, descriptors []models.HarnessDes
 			report.Status = models.CompatibilityConvertible
 			report.CanProjectConvert = true
 			report.Notes = append(report.Notes, fmt.Sprintf("kind %q requires conversion for %s", entity.Kind, descriptor.ID))
-		case len(unsupported) > 0:
+		case len(partition.unsupported) > 0:
 			report.Status = models.CompatibilityPartial
-			report.Notes = append(report.Notes, fmt.Sprintf("%d frontmatter field(s) are not natively supported", len(unsupported)))
+			report.Notes = append(report.Notes, fmt.Sprintf("%d frontmatter field(s) are not natively supported", len(partition.unsupported)))
 		default:
 			report.Status = models.CompatibilityNative
 		}
@@ -97,17 +97,21 @@ func collectPresentFields(meta models.FrontmatterMeta) []string {
 	return out
 }
 
-func partitionFieldsForHarness(harnessID models.HarnessID, fields []string) ([]string, []string) {
-	var supported []string
-	var unsupported []string
+type fieldPartition struct {
+	supported   []string
+	unsupported []string
+}
+
+func partitionFieldsForHarness(harnessID models.HarnessID, fields []string) fieldPartition {
+	var partition fieldPartition
 	for _, field := range fields {
 		if isFieldSupportedByHarness(harnessID, field) {
-			supported = append(supported, field)
+			partition.supported = append(partition.supported, field)
 			continue
 		}
-		unsupported = append(unsupported, field)
+		partition.unsupported = append(partition.unsupported, field)
 	}
-	return supported, unsupported
+	return partition
 }
 
 func isFieldSupportedByHarness(harnessID models.HarnessID, field string) bool {

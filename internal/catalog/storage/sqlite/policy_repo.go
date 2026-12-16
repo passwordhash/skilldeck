@@ -33,7 +33,11 @@ func (store *Store) GetPolicies(ctx context.Context) ([]models.PolicyRule, error
 		rule.HarnessID = models.HarnessID(harnessID)
 		rule.Scope = models.PolicyScope(scope)
 		rule.DesiredMode = models.VisibilityMode(desiredMode)
-		if parsed, err := time.Parse(time.RFC3339Nano, updatedAtRaw); err == nil {
+		if updatedAtRaw != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, updatedAtRaw)
+			if err != nil {
+				return nil, fmt.Errorf("GetPolicies: parse updated_at: %w", err)
+			}
 			rule.UpdatedAt = parsed
 		}
 		rules = append(rules, rule)
@@ -123,17 +127,21 @@ func (store *Store) GetEdgeOverrides(ctx context.Context) ([]models.EdgeOverride
 
 	var overrides []models.EdgeOverride
 	for rows.Next() {
-		var ov models.EdgeOverride
+		var override models.EdgeOverride
 		var edgeKind, verdict, updatedAtRaw string
-		if err := rows.Scan(&ov.FromEntityID, &ov.TargetSlug, &edgeKind, &verdict, &updatedAtRaw); err != nil {
+		if err := rows.Scan(&override.FromEntityID, &override.TargetSlug, &edgeKind, &verdict, &updatedAtRaw); err != nil {
 			return nil, fmt.Errorf("GetEdgeOverrides: scan: %w", err)
 		}
-		ov.EdgeKind = models.EdgeKind(edgeKind)
-		ov.Verdict = models.EdgeVerdict(verdict)
-		if parsed, err := time.Parse(time.RFC3339Nano, updatedAtRaw); err == nil {
-			ov.UpdatedAt = parsed
+		override.EdgeKind = models.EdgeKind(edgeKind)
+		override.Verdict = models.EdgeVerdict(verdict)
+		if updatedAtRaw != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, updatedAtRaw)
+			if err != nil {
+				return nil, fmt.Errorf("GetEdgeOverrides: parse updated_at: %w", err)
+			}
+			override.UpdatedAt = parsed
 		}
-		overrides = append(overrides, ov)
+		overrides = append(overrides, override)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("GetEdgeOverrides: rows: %w", err)
@@ -189,10 +197,18 @@ func (store *Store) GetProfiles(ctx context.Context) ([]models.Profile, error) {
 				return nil, fmt.Errorf("GetProfiles: unmarshal entries: %w", err)
 			}
 		}
-		if parsed, err := time.Parse(time.RFC3339Nano, createdAtRaw); err == nil {
+		if createdAtRaw != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, createdAtRaw)
+			if err != nil {
+				return nil, fmt.Errorf("GetProfiles: parse created_at: %w", err)
+			}
 			profile.CreatedAt = parsed
 		}
-		if parsed, err := time.Parse(time.RFC3339Nano, updatedAtRaw); err == nil {
+		if updatedAtRaw != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, updatedAtRaw)
+			if err != nil {
+				return nil, fmt.Errorf("GetProfiles: parse updated_at: %w", err)
+			}
 			profile.UpdatedAt = parsed
 		}
 		profiles = append(profiles, profile)
@@ -279,13 +295,19 @@ func (store *Store) GetBackups(ctx context.Context) ([]models.BackupRecord, erro
 				return nil, fmt.Errorf("GetBackups: unmarshal restore_meta: %w", err)
 			}
 		}
-		if parsed, err := time.Parse(time.RFC3339Nano, createdAtRaw); err == nil {
+		if createdAtRaw != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, createdAtRaw)
+			if err != nil {
+				return nil, fmt.Errorf("GetBackups: parse created_at: %w", err)
+			}
 			record.CreatedAt = parsed
 		}
 		if restoredAtRaw.Valid && restoredAtRaw.String != "" {
-			if parsed, err := time.Parse(time.RFC3339Nano, restoredAtRaw.String); err == nil {
-				record.RestoredAt = &parsed
+			parsed, err := time.Parse(time.RFC3339Nano, restoredAtRaw.String)
+			if err != nil {
+				return nil, fmt.Errorf("GetBackups: parse restored_at: %w", err)
 			}
+			record.RestoredAt = &parsed
 		}
 		records = append(records, record)
 	}

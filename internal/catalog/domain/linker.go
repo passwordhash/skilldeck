@@ -16,32 +16,122 @@ var (
 	dollarSlugPattern   = regexp.MustCompile(`\$([a-zA-Z0-9][a-zA-Z0-9_-]*)`)
 )
 
+type DetectBrokenEdgesParams struct {
+	Entities    []models.Entity
+	Edges       []models.GraphEdge
+	Policies    []models.PolicyRule
+	Harnesses   []models.HarnessDescriptor
+	ProjectRoot string
+}
+
+type BrokenEdgesResult struct {
+	Edges  []models.GraphEdge
+	Issues []models.DoctorIssue
+}
+
 type edgeDedupKey struct {
 	fromEntityID string
 	targetSlug   string
 	edgeKind     models.EdgeKind
 }
 
+type slugScopeKey struct {
+	projectRoot   string
+	canonicalName string
+}
+
+type resolvedEntityResult struct {
+	entity models.Entity
+	found  bool
+}
+
+type entitySlugIndex struct {
+	byScoped map[slugScopeKey]models.Entity
+}
+
+func buildEntitySlugIndex(entities []models.Entity) entitySlugIndex {
+	byScoped := make(map[slugScopeKey]models.Entity, len(entities))
+	for _, entity := range entities {
+		if entity.CanonicalName == "" {
+			continue
+		}
+		key := slugScopeKey{
+			projectRoot:   entity.ProjectRoot,
+			canonicalName: entity.CanonicalName,
+		}
+		byScoped[key] = entity
+	}
+	return entitySlugIndex{byScoped: byScoped}
+}
+
+func (index entitySlugIndex) resolve(projectRoot, slug string) resolvedEntityResult {
+	if slug == "" {
+		return resolvedEntityResult{}
+	}
+	if projectRoot != "" {
+		projectKey := slugScopeKey{projectRoot: projectRoot, canonicalName: slug}
+		if entity, ok := index.byScoped[projectKey]; ok {
+			return resolvedEntityResult{entity: entity, found: true}
+		}
+	}
+	globalKey := slugScopeKey{projectRoot: "", canonicalName: slug}
+	if entity, ok := index.byScoped[globalKey]; ok {
+		return resolvedEntityResult{entity: entity, found: true}
+	}
+	return resolvedEntityResult{}
+}
+
+type matchSpan struct {
+	lineStart int
+	lineEnd   int
+	quoteText string
+}
+
+func computeMatchSpan(block models.MarkdownBlock, matchStart, matchEnd int) matchSpan {
+	baseLine := block.LineStart
+	if baseLine <= 0 {
+		baseLine = 1
+	}
+	lineStart := baseLine + strings.Count(block.Text[:matchStart], "\n")
+	lineEnd := lineStart + strings.Count(block.Text[matchStart:matchEnd], "\n")
+
+	quoteStart := strings.LastIndex(block.Text[:matchStart], "\n")
+	if quoteStart < 0 {
+		quoteStart = 0
+	} else {
+		quoteStart++
+	}
+
+	quoteEndOffset := strings.Index(block.Text[matchEnd:], "\n")
+	quoteEnd := len(block.Text)
+	if quoteEndOffset >= 0 {
+		quoteEnd = matchEnd + quoteEndOffset
+	}
+
+	return matchSpan{
+		lineStart: lineStart,
+		lineEnd:   lineEnd,
+		quoteText: strings.TrimSpace(block.Text[quoteStart:quoteEnd]),
+	}
+}
+
 func BuildASTEdges(entities []models.Entity, overrides []models.EdgeOverride) []models.GraphEdge {
-	bySlug := make(map[string]models.Entity, len(entities))
+	slugIndex := buildEntitySlugIndex(entities)
 	byPath := make(map[string]models.Entity, len(entities))
 	for _, entity := range entities {
-		if entity.CanonicalName != "" {
-			bySlug[entity.CanonicalName] = entity
-		}
 		if entity.CanonicalPath != "" {
 			byPath[filepath.Clean(entity.CanonicalPath)] = entity
 		}
 	}
 
 	overrideMap := make(map[edgeDedupKey]models.EdgeVerdict, len(overrides))
-	for _, ov := range overrides {
+	for _, override := range overrides {
 		key := edgeDedupKey{
-			fromEntityID: ov.FromEntityID,
-			targetSlug:   ov.TargetSlug,
-			edgeKind:     ov.EdgeKind,
+			fromEntityID: override.FromEntityID,
+			targetSlug:   override.TargetSlug,
+			edgeKind:     override.EdgeKind,
 		}
-		overrideMap[key] = ov.Verdict
+		overrideMap[key] = override.Verdict
 	}
 
 	seen := make(map[edgeDedupKey]bool)
@@ -71,8 +161,9 @@ func BuildASTEdges(entities []models.Entity, overrides []models.EdgeOverride) []
 				continue
 			}
 			toID := ""
-			if target, ok := bySlug[trimmed]; ok {
-				toID = target.ID
+			resolved := slugIndex.resolve(entity.ProjectRoot, trimmed)
+			if resolved.found {
+				toID = resolved.entity.ID
 			}
 			addEdge(models.GraphEdge{
 				FromEntityID: entity.ID,
@@ -88,7 +179,7 @@ func BuildASTEdges(entities []models.Entity, overrides []models.EdgeOverride) []
 
 		for _, block := range entity.Blocks {
 			extractLinkEdges(entity, block, byPath, addEdge)
-			extractMentionEdges(entity, block, bySlug, addEdge)
+			extractMentionEdges(entity, block, slugIndex, addEdge)
 		}
 	}
 
@@ -101,14 +192,14 @@ func extractLinkEdges(
 	byPath map[string]models.Entity,
 	addEdge func(models.GraphEdge),
 ) {
-	matches := markdownLinkPattern.FindAllStringSubmatch(block.Text, -1)
+	matchIndices := markdownLinkPattern.FindAllStringSubmatchIndex(block.Text, -1)
 	baseDir := filepath.Dir(entity.CanonicalPath)
 
-	for _, match := range matches {
-		if len(match) < 2 {
+	for _, indices := range matchIndices {
+		if len(indices) < 4 {
 			continue
 		}
-		rawTarget := strings.TrimSpace(match[1])
+		rawTarget := strings.TrimSpace(block.Text[indices[2]:indices[3]])
 		if rawTarget == "" || strings.HasPrefix(rawTarget, "http://") || strings.HasPrefix(rawTarget, "https://") || strings.HasPrefix(rawTarget, "#") {
 			continue
 		}
@@ -117,6 +208,8 @@ func extractLinkEdges(
 		if cleanTarget == "" {
 			continue
 		}
+
+		span := computeMatchSpan(block, indices[0], indices[1])
 
 		if entity.CanonicalPath != "" {
 			resolved := filepath.Clean(filepath.Join(baseDir, cleanTarget))
@@ -129,9 +222,9 @@ func extractLinkEdges(
 					Origin:       models.EdgeOriginAST,
 					Probability:  1.0,
 					BlockID:      block.ID,
-					LineStart:    block.LineStart,
-					LineEnd:      block.LineEnd,
-					QuoteText:    match[0],
+					LineStart:    span.lineStart,
+					LineEnd:      span.lineEnd,
+					QuoteText:    span.quoteText,
 					SourceSHA256: entity.ContentSHA256,
 				})
 				continue
@@ -146,9 +239,9 @@ func extractLinkEdges(
 				Origin:       models.EdgeOriginAST,
 				Probability:  1.0,
 				BlockID:      block.ID,
-				LineStart:    block.LineStart,
-				LineEnd:      block.LineEnd,
-				QuoteText:    match[0],
+				LineStart:    span.lineStart,
+				LineEnd:      span.lineEnd,
+				QuoteText:    span.quoteText,
 				SourceSHA256: entity.ContentSHA256,
 			})
 		}
@@ -158,68 +251,66 @@ func extractLinkEdges(
 func extractMentionEdges(
 	entity models.Entity,
 	block models.MarkdownBlock,
-	bySlug map[string]models.Entity,
+	slugIndex entitySlugIndex,
 	addEdge func(models.GraphEdge),
 ) {
 	patterns := []*regexp.Regexp{backtickPattern, slashSkillPattern, dollarSlugPattern}
 	for _, pattern := range patterns {
-		matches := pattern.FindAllStringSubmatch(block.Text, -1)
-		for _, match := range matches {
-			if len(match) < 2 {
+		matchIndices := pattern.FindAllStringSubmatchIndex(block.Text, -1)
+		for _, indices := range matchIndices {
+			if len(indices) < 4 {
 				continue
 			}
-			slug := strings.TrimSpace(match[1])
+			slug := strings.TrimSpace(block.Text[indices[2]:indices[3]])
 			if slug == "" || slug == entity.CanonicalName {
 				continue
 			}
-			target, ok := bySlug[slug]
-			if !ok || target.ID == entity.ID {
+			resolved := slugIndex.resolve(entity.ProjectRoot, slug)
+			if !resolved.found || resolved.entity.ID == entity.ID {
 				continue
 			}
 
 			edgeKind := models.EdgeKindConditionalInvoke
-			if target.Kind == models.EntityKindAgent {
+			if resolved.entity.Kind == models.EntityKindAgent {
 				edgeKind = models.EdgeKindSpawnsAgent
 			}
 
+			span := computeMatchSpan(block, indices[0], indices[1])
+
 			addEdge(models.GraphEdge{
 				FromEntityID: entity.ID,
-				ToEntityID:   target.ID,
-				TargetSlug:   target.CanonicalName,
+				ToEntityID:   resolved.entity.ID,
+				TargetSlug:   resolved.entity.CanonicalName,
 				EdgeKind:     edgeKind,
 				Origin:       models.EdgeOriginAST,
 				Probability:  1.0,
 				BlockID:      block.ID,
-				LineStart:    block.LineStart,
-				LineEnd:      block.LineEnd,
-				QuoteText:    match[0],
+				LineStart:    span.lineStart,
+				LineEnd:      span.lineEnd,
+				QuoteText:    span.quoteText,
 				SourceSHA256: entity.ContentSHA256,
 			})
 		}
 	}
 }
 
-func DetectBrokenEdges(
-	entities []models.Entity,
-	edges []models.GraphEdge,
-	policies []models.PolicyRule,
-	harnesses []models.HarnessDescriptor,
-	projectRoot string,
-) ([]models.GraphEdge, []models.DoctorIssue) {
-	byID := make(map[string]models.Entity, len(entities))
-	bySlug := make(map[string]models.Entity, len(entities))
-	for _, entity := range entities {
+type brokenEdgeChecker struct {
+	byID        map[string]models.Entity
+	slugIndex   entitySlugIndex
+	policies    []models.PolicyRule
+	projectRoot string
+	edges       []models.GraphEdge
+	outgoing    map[string][]int
+}
+
+func DetectBrokenEdges(params DetectBrokenEdgesParams) BrokenEdgesResult {
+	byID := make(map[string]models.Entity, len(params.Entities))
+	for _, entity := range params.Entities {
 		byID[entity.ID] = entity
-		if entity.CanonicalName != "" {
-			bySlug[entity.CanonicalName] = entity
-		}
 	}
 
-	outEdges := make([]models.GraphEdge, len(edges))
-	copy(outEdges, edges)
-
-	var issues []models.DoctorIssue
-	emittedIssue := make(map[string]bool)
+	outEdges := make([]models.GraphEdge, len(params.Edges))
+	copy(outEdges, params.Edges)
 
 	outgoing := make(map[string][]int)
 	for index, edge := range outEdges {
@@ -232,7 +323,19 @@ func DetectBrokenEdges(
 		outgoing[edge.FromEntityID] = append(outgoing[edge.FromEntityID], index)
 	}
 
-	for _, harness := range harnesses {
+	checker := &brokenEdgeChecker{
+		byID:        byID,
+		slugIndex:   buildEntitySlugIndex(params.Entities),
+		policies:    params.Policies,
+		projectRoot: params.ProjectRoot,
+		edges:       outEdges,
+		outgoing:    outgoing,
+	}
+
+	var issues []models.DoctorIssue
+	emittedIssue := make(map[string]bool)
+
+	for _, harness := range params.Harnesses {
 		for index := range outEdges {
 			edge := &outEdges[index]
 			if edge.Verdict == models.EdgeVerdictDismissed {
@@ -246,12 +349,12 @@ func DetectBrokenEdges(
 			if !hasFrom {
 				continue
 			}
-			fromMode := resolveEffectiveMode(fromEntity, harness, policies, projectRoot)
+			fromMode := resolveEffectiveMode(fromEntity, harness, params.Policies, params.ProjectRoot)
 			if fromMode == models.VisibilityModeOff {
 				continue
 			}
 
-			brokenReason := checkDirectTargetBroken(edge, byID, bySlug, harness, policies, projectRoot)
+			brokenReason := checker.checkDirectTargetBroken(edge, fromEntity.ProjectRoot, harness)
 			if brokenReason != "" {
 				edge.BrokenInHarnesses = appendUniqueHarness(edge.BrokenInHarnesses, harness.ID)
 				issueID := fmt.Sprintf("broken_dep:%s:%s:%s", fromEntity.ID, edge.TargetSlug, harness.ID)
@@ -274,11 +377,11 @@ func DetectBrokenEdges(
 			}
 		}
 
-		for _, entity := range entities {
-			if resolveEffectiveMode(entity, harness, policies, projectRoot) == models.VisibilityModeOff {
+		for _, entity := range params.Entities {
+			if resolveEffectiveMode(entity, harness, params.Policies, params.ProjectRoot) == models.VisibilityModeOff {
 				continue
 			}
-			transitiveBroken := findTransitiveBrokenTarget(entity.ID, harness, outEdges, outgoing, byID, bySlug, policies, projectRoot)
+			transitiveBroken := checker.findTransitiveBrokenTarget(entity, harness)
 			for _, brokenSlug := range transitiveBroken {
 				issueID := fmt.Sprintf("broken_dep:%s:%s:%s", entity.ID, brokenSlug, harness.ID)
 				if emittedIssue[issueID] {
@@ -302,56 +405,52 @@ func DetectBrokenEdges(
 		}
 	}
 
-	return outEdges, issues
+	return BrokenEdgesResult{
+		Edges:  outEdges,
+		Issues: issues,
+	}
 }
 
-func checkDirectTargetBroken(
+func (checker *brokenEdgeChecker) checkDirectTargetBroken(
 	edge *models.GraphEdge,
-	byID map[string]models.Entity,
-	bySlug map[string]models.Entity,
+	fromProjectRoot string,
 	harness models.HarnessDescriptor,
-	policies []models.PolicyRule,
-	projectRoot string,
 ) string {
-	target, found := resolveTargetEntity(edge, byID, bySlug)
-	if !found {
+	resolved := checker.resolveTargetEntity(edge, fromProjectRoot)
+	if !resolved.found {
 		return fmt.Sprintf("dependency %q does not exist in catalog", edge.TargetSlug)
 	}
+	target := resolved.entity
 	if !containsEntityKind(harness.SupportedKinds, target.Kind) && !containsEntityKind(harness.ConvertibleKinds, target.Kind) {
 		return fmt.Sprintf("dependency %q (%s) is unsupported in %s", target.CanonicalName, target.Kind, harness.ID)
 	}
-	targetMode := resolveEffectiveMode(target, harness, policies, projectRoot)
+	targetMode := resolveEffectiveMode(target, harness, checker.policies, checker.projectRoot)
 	if targetMode == models.VisibilityModeOff {
 		return fmt.Sprintf("dependency %q is off in %s", target.CanonicalName, harness.ID)
 	}
 	return ""
 }
 
-func findTransitiveBrokenTarget(
-	rootID string,
+func (checker *brokenEdgeChecker) findTransitiveBrokenTarget(
+	rootEntity models.Entity,
 	harness models.HarnessDescriptor,
-	edges []models.GraphEdge,
-	outgoing map[string][]int,
-	byID map[string]models.Entity,
-	bySlug map[string]models.Entity,
-	policies []models.PolicyRule,
-	projectRoot string,
 ) []string {
-	visited := map[string]bool{rootID: true}
-	queue := []string{}
+	visited := map[string]bool{rootEntity.ID: true}
+	var queue []models.Entity
 
-	for _, edgeIdx := range outgoing[rootID] {
-		edge := edges[edgeIdx]
-		target, found := resolveTargetEntity(&edge, byID, bySlug)
-		if !found {
+	for _, edgeIndex := range checker.outgoing[rootEntity.ID] {
+		edge := checker.edges[edgeIndex]
+		resolved := checker.resolveTargetEntity(&edge, rootEntity.ProjectRoot)
+		if !resolved.found {
 			continue
 		}
-		if resolveEffectiveMode(target, harness, policies, projectRoot) == models.VisibilityModeOff {
+		target := resolved.entity
+		if resolveEffectiveMode(target, harness, checker.policies, checker.projectRoot) == models.VisibilityModeOff {
 			continue
 		}
 		if !visited[target.ID] {
 			visited[target.ID] = true
-			queue = append(queue, target.ID)
+			queue = append(queue, target)
 		}
 	}
 
@@ -359,13 +458,13 @@ func findTransitiveBrokenTarget(
 	seenBroken := make(map[string]bool)
 
 	for len(queue) > 0 {
-		currentID := queue[0]
+		currentEntity := queue[0]
 		queue = queue[1:]
 
-		for _, edgeIdx := range outgoing[currentID] {
-			edge := edges[edgeIdx]
-			target, found := resolveTargetEntity(&edge, byID, bySlug)
-			if !found {
+		for _, edgeIndex := range checker.outgoing[currentEntity.ID] {
+			edge := checker.edges[edgeIndex]
+			resolved := checker.resolveTargetEntity(&edge, currentEntity.ProjectRoot)
+			if !resolved.found {
 				if !seenBroken[edge.TargetSlug] {
 					seenBroken[edge.TargetSlug] = true
 					broken = append(broken, edge.TargetSlug)
@@ -373,8 +472,9 @@ func findTransitiveBrokenTarget(
 				continue
 			}
 
+			target := resolved.entity
 			supported := containsEntityKind(harness.SupportedKinds, target.Kind) || containsEntityKind(harness.ConvertibleKinds, target.Kind)
-			mode := resolveEffectiveMode(target, harness, policies, projectRoot)
+			mode := resolveEffectiveMode(target, harness, checker.policies, checker.projectRoot)
 			if !supported || mode == models.VisibilityModeOff {
 				if !seenBroken[target.CanonicalName] {
 					seenBroken[target.CanonicalName] = true
@@ -385,7 +485,7 @@ func findTransitiveBrokenTarget(
 
 			if !visited[target.ID] {
 				visited[target.ID] = true
-				queue = append(queue, target.ID)
+				queue = append(queue, target)
 			}
 		}
 	}
@@ -393,18 +493,16 @@ func findTransitiveBrokenTarget(
 	return broken
 }
 
-func resolveTargetEntity(edge *models.GraphEdge, byID, bySlug map[string]models.Entity) (models.Entity, bool) {
+func (checker *brokenEdgeChecker) resolveTargetEntity(edge *models.GraphEdge, fromProjectRoot string) resolvedEntityResult {
 	if edge.ToEntityID != "" {
-		if target, ok := byID[edge.ToEntityID]; ok {
-			return target, true
+		if target, ok := checker.byID[edge.ToEntityID]; ok {
+			return resolvedEntityResult{entity: target, found: true}
 		}
 	}
 	if edge.TargetSlug != "" {
-		if target, ok := bySlug[edge.TargetSlug]; ok {
-			return target, true
-		}
+		return checker.slugIndex.resolve(fromProjectRoot, edge.TargetSlug)
 	}
-	return models.Entity{}, false
+	return resolvedEntityResult{}
 }
 
 func isDependencyEdgeKind(kind models.EdgeKind) bool {

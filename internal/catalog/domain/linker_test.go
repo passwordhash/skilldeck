@@ -7,76 +7,117 @@ import (
 )
 
 func TestBuildASTEdges(t *testing.T) {
-	entities := []models.Entity{
+	tests := []struct {
+		name          string
+		entities      []models.Entity
+		overrides     []models.EdgeOverride
+		fromEntityID  string
+		targetSlug    string
+		wantKind      models.EdgeKind
+		wantToID      string
+		wantVerdict   models.EdgeVerdict
+		wantLineStart int
+		wantLineEnd   int
+		wantQuote     string
+	}{
 		{
-			ID:            "skill-a",
-			Kind:          models.EntityKindSkill,
-			CanonicalName: "skill-a",
-			CanonicalPath: "/skills/skill-a/SKILL.md",
-			ContentSHA256: "sha-a",
-			Frontmatter: models.FrontmatterMeta{
-				Skills: []string{"skill-b"},
-			},
-			Blocks: []models.MarkdownBlock{
+			name:         "frontmatter skill",
+			entities:     baseASTEntities(),
+			fromEntityID: "skill-a",
+			targetSlug:   "skill-b",
+			wantKind:     models.EdgeKindMandatoryInvoke,
+			wantToID:     "skill-b",
+			wantQuote:    "skills: skill-b",
+		},
+		{
+			name:          "references file with exact line span",
+			entities:      baseASTEntities(),
+			fromEntityID:  "skill-a",
+			targetSlug:    "references/guide.md",
+			wantKind:      models.EdgeKindReferencesFile,
+			wantLineStart: 6,
+			wantLineEnd:   6,
+			wantQuote:     "See [guide](references/guide.md)",
+		},
+		{
+			name:          "spawns agent with exact line span",
+			entities:      baseASTEntities(),
+			fromEntityID:  "skill-a",
+			targetSlug:    "agent-x",
+			wantKind:      models.EdgeKindSpawnsAgent,
+			wantToID:      "agent-x",
+			wantLineStart: 7,
+			wantLineEnd:   7,
+			wantQuote:     "Call `agent-x` next",
+		},
+		{
+			name:     "dismissed mention via override",
+			entities: baseASTEntities(),
+			overrides: []models.EdgeOverride{
 				{
-					ID:        "B1",
-					LineStart: 5,
-					LineEnd:   7,
-					Text:      "See [guide](references/guide.md), call `agent-x`, and `/skill:skill-c`.",
+					FromEntityID: "skill-a",
+					TargetSlug:   "skill-c",
+					EdgeKind:     models.EdgeKindConditionalInvoke,
+					Verdict:      models.EdgeVerdictDismissed,
 				},
 			},
+			fromEntityID:  "skill-a",
+			targetSlug:    "skill-c",
+			wantKind:      models.EdgeKindConditionalInvoke,
+			wantToID:      "skill-c",
+			wantVerdict:   models.EdgeVerdictDismissed,
+			wantLineStart: 8,
+			wantLineEnd:   8,
+			wantQuote:     "Or use `/skill:skill-c`",
 		},
 		{
-			ID:            "skill-b",
-			Kind:          models.EntityKindSkill,
-			CanonicalName: "skill-b",
-			CanonicalPath: "/skills/skill-b/SKILL.md",
+			name: "project scoped entity shadows global regardless of slice order",
+			entities: []models.Entity{
+				{
+					ID:            "proj-helper",
+					Kind:          models.EntityKindSkill,
+					CanonicalName: "helper",
+					ProjectRoot:   "/repo",
+				},
+				{
+					ID:            "global-helper",
+					Kind:          models.EntityKindSkill,
+					CanonicalName: "helper",
+				},
+				{
+					ID:            "proj-caller",
+					Kind:          models.EntityKindSkill,
+					CanonicalName: "caller",
+					ProjectRoot:   "/repo",
+					Frontmatter:   models.FrontmatterMeta{Skills: []string{"helper"}},
+				},
+			},
+			fromEntityID: "proj-caller",
+			targetSlug:   "helper",
+			wantKind:     models.EdgeKindMandatoryInvoke,
+			wantToID:     "proj-helper",
+			wantQuote:    "skills: helper",
 		},
-		{
-			ID:            "skill-c",
-			Kind:          models.EntityKindSkill,
-			CanonicalName: "skill-c",
-			CanonicalPath: "/skills/skill-c/SKILL.md",
-		},
-		{
-			ID:            "agent-x",
-			Kind:          models.EntityKindAgent,
-			CanonicalName: "agent-x",
-			CanonicalPath: "/agents/agent-x.md",
-		},
-	}
-
-	overrides := []models.EdgeOverride{
-		{
-			FromEntityID: "skill-a",
-			TargetSlug:   "skill-c",
-			EdgeKind:     models.EdgeKindConditionalInvoke,
-			Verdict:      models.EdgeVerdictDismissed,
-		},
-	}
-
-	edges := BuildASTEdges(entities, overrides)
-
-	tests := []struct {
-		name        string
-		targetSlug  string
-		wantKind    models.EdgeKind
-		wantVerdict models.EdgeVerdict
-	}{
-		{name: "frontmatter skill", targetSlug: "skill-b", wantKind: models.EdgeKindMandatoryInvoke},
-		{name: "references file", targetSlug: "references/guide.md", wantKind: models.EdgeKindReferencesFile},
-		{name: "spawns agent", targetSlug: "agent-x", wantKind: models.EdgeKindSpawnsAgent},
-		{name: "dismissed mention", targetSlug: "skill-c", wantKind: models.EdgeKindConditionalInvoke, wantVerdict: models.EdgeVerdictDismissed},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			found := findEdge(edges, "skill-a", tt.targetSlug, tt.wantKind)
+			edges := BuildASTEdges(tt.entities, tt.overrides)
+			found := findEdge(edges, tt.fromEntityID, tt.targetSlug, tt.wantKind)
 			if found == nil {
-				t.Fatalf("edge skill-a -> %s (%s) not found", tt.targetSlug, tt.wantKind)
+				t.Fatalf("edge %s -> %s (%s) not found", tt.fromEntityID, tt.targetSlug, tt.wantKind)
+			}
+			if found.ToEntityID != tt.wantToID {
+				t.Fatalf("ToEntityID = %q, want %q", found.ToEntityID, tt.wantToID)
 			}
 			if found.Verdict != tt.wantVerdict {
 				t.Fatalf("Verdict = %q, want %q", found.Verdict, tt.wantVerdict)
+			}
+			if found.LineStart != tt.wantLineStart || found.LineEnd != tt.wantLineEnd {
+				t.Fatalf("lines = (%d, %d), want (%d, %d)", found.LineStart, found.LineEnd, tt.wantLineStart, tt.wantLineEnd)
+			}
+			if found.QuoteText != tt.wantQuote {
+				t.Fatalf("QuoteText = %q, want %q", found.QuoteText, tt.wantQuote)
 			}
 		})
 	}
@@ -138,11 +179,57 @@ func TestDetectBrokenEdges(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, issues := DetectBrokenEdges(entities, edges, tt.policies, []models.HarnessDescriptor{harness}, "")
-			if len(issues) != tt.wantIssueCount {
-				t.Fatalf("len(issues) = %d, want %d", len(issues), tt.wantIssueCount)
+			result := DetectBrokenEdges(DetectBrokenEdgesParams{
+				Entities:  entities,
+				Edges:     edges,
+				Policies:  tt.policies,
+				Harnesses: []models.HarnessDescriptor{harness},
+			})
+			if len(result.Issues) != tt.wantIssueCount {
+				t.Fatalf("len(Issues) = %d, want %d", len(result.Issues), tt.wantIssueCount)
 			}
 		})
+	}
+}
+
+func baseASTEntities() []models.Entity {
+	return []models.Entity{
+		{
+			ID:            "skill-a",
+			Kind:          models.EntityKindSkill,
+			CanonicalName: "skill-a",
+			CanonicalPath: "/skills/skill-a/SKILL.md",
+			ContentSHA256: "sha-a",
+			Frontmatter: models.FrontmatterMeta{
+				Skills: []string{"skill-b"},
+			},
+			Blocks: []models.MarkdownBlock{
+				{
+					ID:        "B1",
+					LineStart: 5,
+					LineEnd:   8,
+					Text:      "# Header\nSee [guide](references/guide.md)\nCall `agent-x` next\nOr use `/skill:skill-c`",
+				},
+			},
+		},
+		{
+			ID:            "skill-b",
+			Kind:          models.EntityKindSkill,
+			CanonicalName: "skill-b",
+			CanonicalPath: "/skills/skill-b/SKILL.md",
+		},
+		{
+			ID:            "skill-c",
+			Kind:          models.EntityKindSkill,
+			CanonicalName: "skill-c",
+			CanonicalPath: "/skills/skill-c/SKILL.md",
+		},
+		{
+			ID:            "agent-x",
+			Kind:          models.EntityKindAgent,
+			CanonicalName: "agent-x",
+			CanonicalPath: "/agents/agent-x.md",
+		},
 	}
 }
 

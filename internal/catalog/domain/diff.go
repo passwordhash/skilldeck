@@ -63,10 +63,10 @@ func UnifiedLineDiff(labelA, textA, labelB, textB string) string {
 	fmt.Fprintf(&builder, "--- %s\n", labelA)
 	fmt.Fprintf(&builder, "+++ %s\n", labelB)
 
-	for _, rng := range ranges {
-		aStart, aCount, bStart, bCount := measureHunk(ops[rng.start:rng.end])
-		fmt.Fprintf(&builder, "@@ -%d,%d +%d,%d @@\n", aStart, aCount, bStart, bCount)
-		for _, op := range ops[rng.start:rng.end] {
+	for _, diffRange := range ranges {
+		measurement := measureHunk(ops[diffRange.start:diffRange.end])
+		fmt.Fprintf(&builder, "@@ -%d,%d +%d,%d @@\n", measurement.startA, measurement.countA, measurement.startB, measurement.countB)
+		for _, op := range ops[diffRange.start:diffRange.end] {
 			switch op.kind {
 			case diffOpEqual:
 				fmt.Fprintf(&builder, " %s\n", op.text)
@@ -131,47 +131,59 @@ func computeLineDiffOps(linesA, linesB []string) []diffOp {
 	return ops
 }
 
-func measureHunk(ops []diffOp) (int, int, int, int) {
-	aStart := 0
-	bStart := 0
-	aCount := 0
-	bCount := 0
+type hunkMeasurement struct {
+	startA int
+	countA int
+	startB int
+	countB int
+}
+
+func measureHunk(ops []diffOp) hunkMeasurement {
+	startA := 0
+	startB := 0
+	countA := 0
+	countB := 0
 
 	for _, op := range ops {
 		switch op.kind {
 		case diffOpEqual:
-			if aStart == 0 {
-				aStart = op.lineA
+			if startA == 0 {
+				startA = op.lineA
 			}
-			if bStart == 0 {
-				bStart = op.lineB
+			if startB == 0 {
+				startB = op.lineB
 			}
-			aCount++
-			bCount++
+			countA++
+			countB++
 		case diffOpDelete:
-			if aStart == 0 {
-				aStart = op.lineA
+			if startA == 0 {
+				startA = op.lineA
 			}
-			if bStart == 0 {
-				bStart = op.lineB
+			if startB == 0 {
+				startB = op.lineB
 			}
-			aCount++
+			countA++
 		case diffOpInsert:
-			if aStart == 0 {
-				aStart = op.lineA
+			if startA == 0 {
+				startA = op.lineA
 			}
-			if bStart == 0 {
-				bStart = op.lineB
+			if startB == 0 {
+				startB = op.lineB
 			}
-			bCount++
+			countB++
 		}
 	}
 
-	if aCount == 0 && aStart > 0 {
-		aStart--
+	if countA == 0 && startA > 0 {
+		startA--
 	}
-	if bCount == 0 && bStart > 0 {
-		bStart--
+	if countB == 0 && startB > 0 {
+		startB--
 	}
-	return aStart, aCount, bStart, bCount
+	return hunkMeasurement{
+		startA: startA,
+		countA: countA,
+		startB: startB,
+		countB: countB,
+	}
 }

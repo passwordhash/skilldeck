@@ -24,6 +24,14 @@ type CatalogData struct {
 	Edges    []models.GraphEdge
 }
 
+type UpsertJevEntityResultParams struct {
+	EntityID     string
+	SourceSHA256 string
+	DomainTag    string
+	ManualProb   float64
+	JevEdges     []models.GraphEdge
+}
+
 type existingEntityJevMeta struct {
 	contentSHA256       string
 	domainTag           string
@@ -49,15 +57,15 @@ func (store *Store) ReplaceCatalogSnapshot(ctx context.Context, params ReplaceCa
 		return fmt.Errorf("ReplaceCatalogSnapshot: %w", err)
 	}
 
-	clearStmts := []string{
+	clearStatements := []string{
 		"DELETE FROM edges",
 		"DELETE FROM entity_mounts",
 		"DELETE FROM entities",
 		"DELETE FROM sources",
 	}
-	for _, stmt := range clearStmts {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("ReplaceCatalogSnapshot: %s: %w", stmt, err)
+	for _, statement := range clearStatements {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("ReplaceCatalogSnapshot: %s: %w", statement, err)
 		}
 	}
 
@@ -81,12 +89,12 @@ func (store *Store) ReplaceCatalogSnapshot(ctx context.Context, params ReplaceCa
 
 	entitySHA := make(map[string]string, len(params.Entities))
 	for _, entity := range params.Entities {
-		if prev, ok := existingMeta[entity.ID]; ok && prev.contentSHA256 == entity.ContentSHA256 {
+		if previous, ok := existingMeta[entity.ID]; ok && previous.contentSHA256 == entity.ContentSHA256 {
 			if entity.DomainTag == "" {
-				entity.DomainTag = prev.domainTag
+				entity.DomainTag = previous.domainTag
 			}
 			if entity.ManualRecommendProb == 0 {
-				entity.ManualRecommendProb = prev.manualRecommendProb
+				entity.ManualRecommendProb = previous.manualRecommendProb
 			}
 		}
 		entitySHA[entity.ID] = entity.ContentSHA256
@@ -163,14 +171,7 @@ func (store *Store) LoadCatalog(ctx context.Context) (CatalogData, error) {
 	return data, nil
 }
 
-func (store *Store) UpsertJevEntityResult(
-	ctx context.Context,
-	entityID string,
-	sourceSHA256 string,
-	domainTag string,
-	manualProb float64,
-	jevEdges []models.GraphEdge,
-) error {
+func (store *Store) UpsertJevEntityResult(ctx context.Context, params UpsertJevEntityResultParams) error {
 	tx, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("UpsertJevEntityResult: begin tx: %w", err)
@@ -182,29 +183,29 @@ func (store *Store) UpsertJevEntityResult(
 	_, err = tx.ExecContext(
 		ctx,
 		`UPDATE entities SET domain_tag = ?, manual_recommend_prob = ? WHERE id = ?`,
-		domainTag,
-		manualProb,
-		entityID,
+		params.DomainTag,
+		params.ManualProb,
+		params.EntityID,
 	)
 	if err != nil {
-		return fmt.Errorf("UpsertJevEntityResult: update entity %s: %w", entityID, err)
+		return fmt.Errorf("UpsertJevEntityResult: update entity %s: %w", params.EntityID, err)
 	}
 
 	_, err = tx.ExecContext(
 		ctx,
 		`DELETE FROM edges WHERE from_entity_id = ? AND origin = ?`,
-		entityID,
+		params.EntityID,
 		string(models.EdgeOriginJev),
 	)
 	if err != nil {
 		return fmt.Errorf("UpsertJevEntityResult: delete jev edges: %w", err)
 	}
 
-	for _, edge := range jevEdges {
-		edge.FromEntityID = entityID
+	for _, edge := range params.JevEdges {
+		edge.FromEntityID = params.EntityID
 		edge.Origin = models.EdgeOriginJev
 		if edge.SourceSHA256 == "" {
-			edge.SourceSHA256 = sourceSHA256
+			edge.SourceSHA256 = params.SourceSHA256
 		}
 		if err := insertEdgeRow(ctx, tx, edge); err != nil {
 			return fmt.Errorf("UpsertJevEntityResult: %w", err)
@@ -231,19 +232,19 @@ func (store *Store) GetSessionFiles(ctx context.Context) (map[string]models.Sess
 
 	records := make(map[string]models.SessionFileRecord)
 	for rows.Next() {
-		var rec models.SessionFileRecord
+		var record models.SessionFileRecord
 		var harnessID string
 		var activationsJSON string
-		if err := rows.Scan(&rec.FilePath, &harnessID, &rec.MtimeUnix, &rec.SizeBytes, &rec.ProjectHint, &activationsJSON); err != nil {
+		if err := rows.Scan(&record.FilePath, &harnessID, &record.MtimeUnix, &record.SizeBytes, &record.ProjectHint, &activationsJSON); err != nil {
 			return nil, fmt.Errorf("GetSessionFiles: scan: %w", err)
 		}
-		rec.HarnessID = models.HarnessID(harnessID)
+		record.HarnessID = models.HarnessID(harnessID)
 		if activationsJSON != "" {
-			if err := json.Unmarshal([]byte(activationsJSON), &rec.Activations); err != nil {
+			if err := json.Unmarshal([]byte(activationsJSON), &record.Activations); err != nil {
 				return nil, fmt.Errorf("GetSessionFiles: unmarshal activations: %w", err)
 			}
 		}
-		records[rec.FilePath] = rec
+		records[record.FilePath] = record
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("GetSessionFiles: rows: %w", err)
@@ -260,8 +261,8 @@ func (store *Store) SaveSessionFiles(ctx context.Context, records []models.Sessi
 		_ = tx.Rollback()
 	}()
 
-	for _, rec := range records {
-		activationsBytes, err := json.Marshal(rec.Activations)
+	for _, record := range records {
+		activationsBytes, err := json.Marshal(record.Activations)
 		if err != nil {
 			return fmt.Errorf("SaveSessionFiles: marshal activations: %w", err)
 		}
@@ -275,15 +276,15 @@ func (store *Store) SaveSessionFiles(ctx context.Context, records []models.Sessi
 			   size_bytes = excluded.size_bytes,
 			   project_hint = excluded.project_hint,
 			   activations_json = excluded.activations_json`,
-			rec.FilePath,
-			string(rec.HarnessID),
-			rec.MtimeUnix,
-			rec.SizeBytes,
-			rec.ProjectHint,
+			record.FilePath,
+			string(record.HarnessID),
+			record.MtimeUnix,
+			record.SizeBytes,
+			record.ProjectHint,
 			string(activationsBytes),
 		)
 		if err != nil {
-			return fmt.Errorf("SaveSessionFiles: upsert %s: %w", rec.FilePath, err)
+			return fmt.Errorf("SaveSessionFiles: upsert %s: %w", record.FilePath, err)
 		}
 	}
 
@@ -336,7 +337,7 @@ func loadExistingJevEdges(ctx context.Context, tx *sql.Tx) ([]models.GraphEdge, 
 }
 
 func insertEntityRow(ctx context.Context, tx *sql.Tx, entity models.Entity) error {
-	fmBytes, err := json.Marshal(entity.Frontmatter)
+	frontmatterBytes, err := json.Marshal(entity.Frontmatter)
 	if err != nil {
 		return fmt.Errorf("insertEntityRow: marshal frontmatter: %w", err)
 	}
@@ -348,7 +349,7 @@ func insertEntityRow(ctx context.Context, tx *sql.Tx, entity models.Entity) erro
 	if err != nil {
 		return fmt.Errorf("insertEntityRow: marshal deltas: %w", err)
 	}
-	compatBytes, err := json.Marshal(entity.Compatibility)
+	compatibilityBytes, err := json.Marshal(entity.Compatibility)
 	if err != nil {
 		return fmt.Errorf("insertEntityRow: marshal compatibility: %w", err)
 	}
@@ -382,10 +383,10 @@ func insertEntityRow(ctx context.Context, tx *sql.Tx, entity models.Entity) erro
 		entity.ProjectRoot,
 		entity.ContentSHA256,
 		entity.Description,
-		string(fmBytes),
+		string(frontmatterBytes),
 		string(blocksBytes),
 		string(deltasBytes),
-		string(compatBytes),
+		string(compatibilityBytes),
 		entity.BodyTokens,
 		entity.DescTokens,
 		entity.DomainTag,
@@ -515,14 +516,14 @@ func (store *Store) loadEntities(ctx context.Context) ([]models.Entity, error) {
 	var entities []models.Entity
 	for rows.Next() {
 		var entity models.Entity
-		var kind, fmJSON, blocksJSON, deltasJSON, compatJSON, updatedAtRaw string
+		var kind, frontmatterJSON, blocksJSON, deltasJSON, compatibilityJSON, updatedAtRaw string
 		var lastActivated sql.NullString
 		var isBuiltin, hasDrift, hasBrokenDeps int
 
 		err := rows.Scan(
 			&entity.ID, &kind, &entity.CanonicalName, &entity.DisplayName, &entity.CanonicalPath,
 			&entity.SourceID, &entity.SourceLabel, &entity.ProjectRoot, &entity.ContentSHA256,
-			&entity.Description, &fmJSON, &blocksJSON, &deltasJSON, &compatJSON,
+			&entity.Description, &frontmatterJSON, &blocksJSON, &deltasJSON, &compatibilityJSON,
 			&entity.BodyTokens, &entity.DescTokens, &entity.DomainTag, &entity.ManualRecommendProb,
 			&entity.Activations30d, &lastActivated, &isBuiltin, &hasDrift, &hasBrokenDeps, &updatedAtRaw,
 		)
@@ -535,8 +536,8 @@ func (store *Store) loadEntities(ctx context.Context) ([]models.Entity, error) {
 		entity.HasDrift = intToBool(hasDrift)
 		entity.HasBrokenDeps = intToBool(hasBrokenDeps)
 
-		if fmJSON != "" {
-			if err := json.Unmarshal([]byte(fmJSON), &entity.Frontmatter); err != nil {
+		if frontmatterJSON != "" {
+			if err := json.Unmarshal([]byte(frontmatterJSON), &entity.Frontmatter); err != nil {
 				return nil, fmt.Errorf("loadEntities: unmarshal frontmatter: %w", err)
 			}
 		}
@@ -550,18 +551,23 @@ func (store *Store) loadEntities(ctx context.Context) ([]models.Entity, error) {
 				return nil, fmt.Errorf("loadEntities: unmarshal deltas: %w", err)
 			}
 		}
-		if compatJSON != "" {
-			if err := json.Unmarshal([]byte(compatJSON), &entity.Compatibility); err != nil {
+		if compatibilityJSON != "" {
+			if err := json.Unmarshal([]byte(compatibilityJSON), &entity.Compatibility); err != nil {
 				return nil, fmt.Errorf("loadEntities: unmarshal compatibility: %w", err)
 			}
 		}
 		if lastActivated.Valid && lastActivated.String != "" {
 			parsed, err := time.Parse(time.RFC3339Nano, lastActivated.String)
-			if err == nil {
-				entity.LastActivatedAt = &parsed
+			if err != nil {
+				return nil, fmt.Errorf("loadEntities: parse last_activated_at: %w", err)
 			}
+			entity.LastActivatedAt = &parsed
 		}
-		if parsed, err := time.Parse(time.RFC3339Nano, updatedAtRaw); err == nil {
+		if updatedAtRaw != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, updatedAtRaw)
+			if err != nil {
+				return nil, fmt.Errorf("loadEntities: parse updated_at: %w", err)
+			}
 			entity.UpdatedAt = parsed
 		}
 

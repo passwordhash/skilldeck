@@ -98,7 +98,7 @@ func TestParseDocument(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			meta, _, blocks, err := ParseDocument(tt.kind, tt.raw)
+			parsed, err := ParseDocument(tt.kind, tt.raw)
 			if tt.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got nil")
@@ -108,23 +108,23 @@ func TestParseDocument(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if meta.Name != tt.wantName {
-				t.Fatalf("Name = %q, want %q", meta.Name, tt.wantName)
+			if parsed.Frontmatter.Name != tt.wantName {
+				t.Fatalf("Name = %q, want %q", parsed.Frontmatter.Name, tt.wantName)
 			}
-			if meta.ArgumentHint != tt.wantHint {
-				t.Fatalf("ArgumentHint = %q, want %q", meta.ArgumentHint, tt.wantHint)
+			if parsed.Frontmatter.ArgumentHint != tt.wantHint {
+				t.Fatalf("ArgumentHint = %q, want %q", parsed.Frontmatter.ArgumentHint, tt.wantHint)
 			}
-			if meta.DisableModelInvocation != tt.wantDisable {
-				t.Fatalf("DisableModelInvocation = %v, want %v", meta.DisableModelInvocation, tt.wantDisable)
+			if parsed.Frontmatter.DisableModelInvocation != tt.wantDisable {
+				t.Fatalf("DisableModelInvocation = %v, want %v", parsed.Frontmatter.DisableModelInvocation, tt.wantDisable)
 			}
-			if len(meta.Skills) != tt.wantSkills {
-				t.Fatalf("len(Skills) = %d, want %d", len(meta.Skills), tt.wantSkills)
+			if len(parsed.Frontmatter.Skills) != tt.wantSkills {
+				t.Fatalf("len(Skills) = %d, want %d", len(parsed.Frontmatter.Skills), tt.wantSkills)
 			}
-			if len(meta.ExcludeTools) != tt.wantExclude {
-				t.Fatalf("len(ExcludeTools) = %d, want %d", len(meta.ExcludeTools), tt.wantExclude)
+			if len(parsed.Frontmatter.ExcludeTools) != tt.wantExclude {
+				t.Fatalf("len(ExcludeTools) = %d, want %d", len(parsed.Frontmatter.ExcludeTools), tt.wantExclude)
 			}
-			if len(blocks) != tt.wantBlocksCount {
-				t.Fatalf("len(blocks) = %d, want %d", len(blocks), tt.wantBlocksCount)
+			if len(parsed.Blocks) != tt.wantBlocksCount {
+				t.Fatalf("len(Blocks) = %d, want %d", len(parsed.Blocks), tt.wantBlocksCount)
 			}
 		})
 	}
@@ -140,6 +140,7 @@ func TestParseOpenAIYAML(t *testing.T) {
 		wantAllow *bool
 		wantTitle string
 		wantDesc  string
+		wantErr   bool
 	}{
 		{
 			name:      "explicit false",
@@ -156,28 +157,35 @@ func TestParseOpenAIYAML(t *testing.T) {
 			wantDesc:  "",
 		},
 		{
-			name:      "invalid yaml",
-			raw:       "policy: [bad",
-			wantAllow: nil,
-			wantTitle: "",
-			wantDesc:  "",
+			name:    "invalid yaml",
+			raw:     "policy: [bad",
+			wantErr: true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			allow, title, desc := ParseOpenAIYAML(tt.raw)
-			if (allow == nil) != (tt.wantAllow == nil) {
-				t.Fatalf("allow = %v, want %v", allow, tt.wantAllow)
+			meta, err := ParseOpenAIYAML(tt.raw)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil")
+				}
+				return
 			}
-			if allow != nil && *allow != *tt.wantAllow {
-				t.Fatalf("*allow = %v, want %v", *allow, *tt.wantAllow)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
 			}
-			if title != tt.wantTitle {
-				t.Fatalf("title = %q, want %q", title, tt.wantTitle)
+			if (meta.AllowImplicitInvocation == nil) != (tt.wantAllow == nil) {
+				t.Fatalf("AllowImplicitInvocation = %v, want %v", meta.AllowImplicitInvocation, tt.wantAllow)
 			}
-			if desc != tt.wantDesc {
-				t.Fatalf("desc = %q, want %q", desc, tt.wantDesc)
+			if meta.AllowImplicitInvocation != nil && *meta.AllowImplicitInvocation != *tt.wantAllow {
+				t.Fatalf("*AllowImplicitInvocation = %v, want %v", *meta.AllowImplicitInvocation, *tt.wantAllow)
+			}
+			if meta.DisplayName != tt.wantTitle {
+				t.Fatalf("DisplayName = %q, want %q", meta.DisplayName, tt.wantTitle)
+			}
+			if meta.ShortDescription != tt.wantDesc {
+				t.Fatalf("ShortDescription = %q, want %q", meta.ShortDescription, tt.wantDesc)
 			}
 		})
 	}

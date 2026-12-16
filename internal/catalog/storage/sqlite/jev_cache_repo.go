@@ -10,6 +10,11 @@ import (
 	"github.com/passwordhash/skilldeck/internal/catalog/models"
 )
 
+type JevCacheStats struct {
+	Count          int
+	LastAnalyzedAt *time.Time
+}
+
 func (store *Store) GetJevCache(ctx context.Context, contentSHA256, catalogHash string) (*models.JevCacheEntry, error) {
 	row := store.db.QueryRowContext(
 		ctx,
@@ -28,7 +33,11 @@ func (store *Store) GetJevCache(ctx context.Context, contentSHA256, catalogHash 
 	if err != nil {
 		return nil, fmt.Errorf("GetJevCache: %w", err)
 	}
-	if parsed, parseErr := time.Parse(time.RFC3339Nano, analyzedAtRaw); parseErr == nil {
+	if analyzedAtRaw != "" {
+		parsed, parseErr := time.Parse(time.RFC3339Nano, analyzedAtRaw)
+		if parseErr != nil {
+			return nil, fmt.Errorf("GetJevCache: parse analyzed_at: %w", parseErr)
+		}
 		entry.AnalyzedAt = parsed
 	}
 	return &entry, nil
@@ -59,7 +68,7 @@ func (store *Store) SaveJevCache(ctx context.Context, entry models.JevCacheEntry
 	return nil
 }
 
-func (store *Store) CountJevCache(ctx context.Context) (int, *time.Time, error) {
+func (store *Store) CountJevCache(ctx context.Context) (JevCacheStats, error) {
 	var total int
 	var maxAnalyzed sql.NullString
 	err := store.db.QueryRowContext(
@@ -67,16 +76,19 @@ func (store *Store) CountJevCache(ctx context.Context) (int, *time.Time, error) 
 		`SELECT COUNT(*), MAX(analyzed_at) FROM jev_cache`,
 	).Scan(&total, &maxAnalyzed)
 	if err != nil {
-		return 0, nil, fmt.Errorf("CountJevCache: %w", err)
+		return JevCacheStats{}, fmt.Errorf("CountJevCache: %w", err)
 	}
 	if !maxAnalyzed.Valid || maxAnalyzed.String == "" {
-		return total, nil, nil
+		return JevCacheStats{Count: total}, nil
 	}
 	parsed, err := time.Parse(time.RFC3339Nano, maxAnalyzed.String)
 	if err != nil {
-		return total, nil, nil
+		return JevCacheStats{}, fmt.Errorf("CountJevCache: parse analyzed_at: %w", err)
 	}
-	return total, &parsed, nil
+	return JevCacheStats{
+		Count:          total,
+		LastAnalyzedAt: &parsed,
+	}, nil
 }
 
 func (store *Store) ReplaceJevCollisions(ctx context.Context, records []models.JevCollisionRecord) error {
@@ -138,7 +150,11 @@ func (store *Store) GetJevCollisions(ctx context.Context) ([]models.JevCollision
 		if err := rows.Scan(&record.PairKey, &record.EntityAID, &record.EntityBID, &record.Probability, &analyzedAtRaw); err != nil {
 			return nil, fmt.Errorf("GetJevCollisions: scan: %w", err)
 		}
-		if parsed, err := time.Parse(time.RFC3339Nano, analyzedAtRaw); err == nil {
+		if analyzedAtRaw != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, analyzedAtRaw)
+			if err != nil {
+				return nil, fmt.Errorf("GetJevCollisions: parse analyzed_at: %w", err)
+			}
 			record.AnalyzedAt = parsed
 		}
 		records = append(records, record)
