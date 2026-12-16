@@ -1,5 +1,7 @@
 .PHONY: web-build build build-darwin-arm64 build-linux-amd64 fmt lint test
 
+GO_PKGS := ./cmd/... ./internal/... ./web
+
 web-build:
 	npm --prefix web run build
 
@@ -13,10 +15,10 @@ build-linux-amd64:
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/skilldeck-linux-amd64 ./cmd/skilldeck
 
 fmt:
-	golangci-lint fmt
+	GOTOOLCHAIN=go1.26.5 golangci-lint fmt
 
 lint:
-	golangci-lint run ./...
+	GOTOOLCHAIN=go1.26.5 golangci-lint run $(GO_PKGS)
 
 test:
-	go test -race -count=1 ./...
+	go test -race -count=1 $(GO_PKGS)

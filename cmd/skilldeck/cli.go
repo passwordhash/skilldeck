@@ -7,20 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
-	"strings"
 	"text/tabwriter"
 	"time"
 
-	"github.com/passwordhash/skilldeck/internal/catalog/clients/jev"
-	"github.com/passwordhash/skilldeck/internal/catalog/domain"
-	"github.com/passwordhash/skilldeck/internal/catalog/harnesses"
 	"github.com/passwordhash/skilldeck/internal/catalog/models"
-	"github.com/passwordhash/skilldeck/internal/catalog/scanner"
-	"github.com/passwordhash/skilldeck/internal/catalog/storage/sqlite"
 	"github.com/passwordhash/skilldeck/internal/catalog/transport/httpapi"
 	"github.com/passwordhash/skilldeck/internal/catalog/usecase"
 	"github.com/passwordhash/skilldeck/web"
@@ -32,28 +24,6 @@ const (
 	httpReadHeaderTimeout = 10 * time.Second
 	httpShutdownTimeout   = 5 * time.Second
 )
-
-type appPaths struct {
-	homeDir        string
-	dbPath         string
-	projectionsDir string
-	backupsDir     string
-	configPath     string
-	harnessesDir   string
-}
-
-type appRuntime struct {
-	paths   appPaths
-	store   *sqlite.Store
-	useCase *usecase.CatalogUseCase
-}
-
-func (a *appRuntime) Close() error {
-	if a == nil || a.store == nil {
-		return nil
-	}
-	return a.store.Close()
-}
 
 func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
@@ -69,77 +39,27 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	case "profile":
 		return runProfile(ctx, args[1:], stdout, stderr)
 	case "analyze":
-		return runAnalyze(ctx, stdout)
+		return runAnalyze(ctx, stdout, stderr)
 	case "doctor":
-		return runDoctor(ctx, stdout)
+		return runDoctor(ctx, stdout, stderr)
 	case "backup":
-		return runBackup(ctx, args[1:], stdout)
+		return runBackup(ctx, args[1:], stdout, stderr)
 	default:
 		return fmt.Errorf("runCLI: unknown command %q", args[0])
 	}
 }
 
-func newAppRuntime(ctx context.Context) (*appRuntime, error) {
-	paths, err := resolveAppPaths()
-	if err != nil {
-		return nil, fmt.Errorf("newAppRuntime: %w", err)
-	}
-
-	store, err := sqlite.Open(ctx, paths.dbPath)
-	if err != nil {
-		return nil, fmt.Errorf("newAppRuntime: %w", err)
-	}
-
-	registry := harnesses.NewRegistry(
-		harnesses.NewPiAdapter(paths.homeDir),
-		harnesses.NewCodexAdapter(paths.homeDir, harnesses.NewDefaultConverter()),
-		harnesses.NewAntigravityAdapter(paths.homeDir),
-	)
-	extraAdapters, err := harnesses.LoadDirectoryAdapters(ctx, paths.harnessesDir, paths.homeDir)
-	if err == nil {
-		for _, adapter := range extraAdapters {
-			registry.Register(adapter)
-		}
-	}
-
-	catalogScanner := scanner.NewScanner(registry, scanner.ScanOptions{
-		HomeDir:        paths.homeDir,
-		DocumentParser: parseDocumentAdapter,
-	})
-	sessionIndexer := scanner.NewSessionIndexer(registry, paths.homeDir)
-	backupManager := harnesses.NewBackupManager(paths.backupsDir)
-	jevClient := jev.NewClient(nil)
-
-	catalogUC := usecase.NewCatalogUseCase(usecase.Dependencies{
-		Store:          store,
-		Scanner:        catalogScanner,
-		SessionIndexer: sessionIndexer,
-		Registry:       registry,
-		JevClient:      jevClient,
-		BackupManager:  backupManager,
-		ConfigPath:     paths.configPath,
-		ProjectionRoot: paths.projectionsDir,
-		HomeDir:        paths.homeDir,
-	})
-
-	return &appRuntime{
-		paths:   paths,
-		store:   store,
-		useCase: catalogUC,
-	}, nil
-}
-
 func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	host := fs.String("host", defaultHost, "listen host")
-	port := fs.Int("port", defaultPort, "listen port")
-	openBrowser := fs.Bool("open", false, "open browser")
-	if err := fs.Parse(args); err != nil {
+	flagSet := flag.NewFlagSet("serve", flag.ContinueOnError)
+	flagSet.SetOutput(stderr)
+	host := flagSet.String("host", defaultHost, "listen host")
+	port := flagSet.Int("port", defaultPort, "listen port")
+	openBrowser := flagSet.Bool("open", false, "open browser")
+	if err := flagSet.Parse(args); err != nil {
 		return fmt.Errorf("runServe: %w", err)
 	}
 
-	app, err := newAppRuntime(ctx)
+	app, err := newAppRuntime(ctx, stderr)
 	if err != nil {
 		return fmt.Errorf("runServe: %w", err)
 	}
@@ -147,67 +67,66 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		_ = app.Close()
 	}()
 
-	watchRoots := []string{
-		filepath.Join(app.paths.homeDir, ".agents", "skills"),
-		filepath.Join(app.paths.homeDir, ".pi", "agent"),
-		filepath.Join(app.paths.homeDir, ".codex"),
-		filepath.Join(app.paths.homeDir, ".gemini", "config"),
-	}
-	_ = usecase.StartWatcher(ctx, watchRoots, func() {
+	watchRoots := usecase.DefaultWatchRoots(app.paths.homeDir)
+	if watchErr := usecase.StartWatcher(ctx, watchRoots, func() {
 		_, _ = app.useCase.Scan(ctx)
-	})
+	}); watchErr != nil && stderr != nil {
+		_, _ = fmt.Fprintf(stderr, "warning: filesystem watcher disabled: %v\n", watchErr)
+	}
 
 	staticFS, err := web.StaticFS()
 	if err != nil {
 		return fmt.Errorf("runServe: %w", err)
 	}
 	handler := httpapi.NewServer(app.useCase, staticFS)
-	addr := fmt.Sprintf("%s:%d", *host, *port)
-	srv := &http.Server{
-		Addr:              addr,
+	listenAddress := fmt.Sprintf("%s:%d", *host, *port)
+	httpServer := &http.Server{
+		Addr:              listenAddress,
 		Handler:           handler,
 		ReadHeaderTimeout: httpReadHeaderTimeout,
 	}
 
 	serverErrCh := make(chan error, 1)
 	go func() {
-		err := srv.ListenAndServe()
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serverErrCh <- err
+		listenErr := httpServer.ListenAndServe()
+		if listenErr != nil && !errors.Is(listenErr, http.ErrServerClosed) {
+			serverErrCh <- listenErr
 			return
 		}
 		serverErrCh <- nil
 	}()
 
-	url := fmt.Sprintf("http://%s", addr)
-	_, _ = fmt.Fprintf(stdout, "SkillDeck listening on %s\n", url)
+	serverURL := fmt.Sprintf("http://%s", listenAddress)
+	_, _ = fmt.Fprintf(stdout, "SkillDeck listening on %s\n", serverURL)
 	if *openBrowser {
-		openURL(ctx, url)
+		openURL(ctx, serverURL)
 	}
 
 	select {
-	case err := <-serverErrCh:
-		if err != nil {
-			return fmt.Errorf("runServe: %w", err)
+	case serveErr := <-serverErrCh:
+		if serveErr != nil {
+			return fmt.Errorf("runServe: %w", serveErr)
 		}
 		return nil
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
 		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
+		if shutdownErr := httpServer.Shutdown(shutdownCtx); shutdownErr != nil && stderr != nil {
+			_, _ = fmt.Fprintf(stderr, "warning: http server shutdown failed: %v\n", shutdownErr)
+		}
 		return nil
 	}
 }
 
 func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	project := fs.String("project", "", "project root")
-	if err := fs.Parse(args); err != nil {
+	flagSet := flag.NewFlagSet("status", flag.ContinueOnError)
+	flagSet.SetOutput(stderr)
+	project := flagSet.String("project", "", "project root")
+	if err := flagSet.Parse(args); err != nil {
 		return fmt.Errorf("runStatus: %w", err)
 	}
 
-	app, err := newAppRuntime(ctx)
+	app, err := newAppRuntime(ctx, stderr)
 	if err != nil {
 		return fmt.Errorf("runStatus: %w", err)
 	}
@@ -220,15 +139,15 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return fmt.Errorf("runStatus: %w", err)
 	}
 
-	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "HARNESS\tAUTO\tMANUAL\tOFF\tSTARTUP TOKENS")
+	tabWriter := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tabWriter, "HARNESS\tAUTO\tMANUAL\tOFF\tSTARTUP TOKENS")
 	for _, descriptor := range snapshot.Harnesses {
-		preview, prevErr := app.useCase.GetContextPreview(ctx, descriptor.ID, *project)
-		if prevErr != nil {
+		preview, previewErr := app.useCase.GetContextPreview(ctx, descriptor.ID, *project)
+		if previewErr != nil {
 			continue
 		}
 		_, _ = fmt.Fprintf(
-			tw,
+			tabWriter,
 			"%s\t%d\t%d\t%d\t%d\n",
 			descriptor.ID,
 			len(preview.AutoItems),
@@ -237,7 +156,7 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 			preview.TotalStartupTokens,
 		)
 	}
-	_ = tw.Flush()
+	_ = tabWriter.Flush()
 	_, _ = fmt.Fprintf(
 		stdout,
 		"\nEntities: %d | Doctor: %d total (%d errors, %d warnings, %d info)\n",
@@ -255,12 +174,12 @@ func runSet(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		return fmt.Errorf("runSet: %w: entity name is required", models.ErrInvalidInput)
 	}
 	entityName := args[0]
-	fs := flag.NewFlagSet("set", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	harnessFlag := fs.String("harness", "all", "harness id or all")
-	modeFlag := fs.String("mode", "", "auto|manual|off")
-	projectFlag := fs.String("project", "", "project root")
-	if err := fs.Parse(args[1:]); err != nil {
+	flagSet := flag.NewFlagSet("set", flag.ContinueOnError)
+	flagSet.SetOutput(stderr)
+	harnessFlag := flagSet.String("harness", "all", "harness id or all")
+	modeFlag := flagSet.String("mode", "", "auto|manual|off")
+	projectFlag := flagSet.String("project", "", "project root")
+	if err := flagSet.Parse(args[1:]); err != nil {
 		return fmt.Errorf("runSet: %w", err)
 	}
 
@@ -269,7 +188,7 @@ func runSet(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		return fmt.Errorf("runSet: %w", err)
 	}
 
-	app, err := newAppRuntime(ctx)
+	app, err := newAppRuntime(ctx, stderr)
 	if err != nil {
 		return fmt.Errorf("runSet: %w", err)
 	}
@@ -312,11 +231,11 @@ func runSet(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 			Mode:        mode,
 		})
 	}
-	results, err := app.useCase.SetPoliciesBulk(ctx, models.BulkPolicyIn{Items: items})
+	result, err := app.useCase.SetPoliciesBulk(ctx, models.BulkPolicyIn{Items: items})
 	if err != nil {
 		return fmt.Errorf("runSet: %w", err)
 	}
-	_, _ = fmt.Fprintf(stdout, "Updated %d policy rule(s) for %s -> %s\n", len(results), entity.CanonicalName, mode)
+	_, _ = fmt.Fprintf(stdout, "Updated %d policy rule(s) for %s -> %s\n", result.UpdatedCount, entity.CanonicalName, mode)
 	return nil
 }
 
@@ -324,7 +243,7 @@ func runProfile(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if len(args) == 0 {
 		return fmt.Errorf("runProfile: %w: subcommand required (list|save|apply)", models.ErrInvalidInput)
 	}
-	app, err := newAppRuntime(ctx)
+	app, err := newAppRuntime(ctx, stderr)
 	if err != nil {
 		return fmt.Errorf("runProfile: %w", err)
 	}
@@ -338,22 +257,22 @@ func runProfile(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		if listErr != nil {
 			return fmt.Errorf("runProfile: %w", listErr)
 		}
-		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-		_, _ = fmt.Fprintln(tw, "ID\tNAME\tENTRIES\tDESCRIPTION")
+		tabWriter := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		_, _ = fmt.Fprintln(tabWriter, "ID\tNAME\tENTRIES\tDESCRIPTION")
 		for _, profile := range profiles {
-			_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%s\n", profile.ID, profile.Name, len(profile.Entries), profile.Description)
+			_, _ = fmt.Fprintf(tabWriter, "%s\t%s\t%d\t%s\n", profile.ID, profile.Name, len(profile.Entries), profile.Description)
 		}
-		_ = tw.Flush()
+		_ = tabWriter.Flush()
 		return nil
 	case "save":
 		if len(args) < 2 {
 			return fmt.Errorf("runProfile: %w: profile name required", models.ErrInvalidInput)
 		}
 		name := args[1]
-		fs := flag.NewFlagSet("profile save", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		description := fs.String("description", "", "profile description")
-		if parseErr := fs.Parse(args[2:]); parseErr != nil {
+		flagSet := flag.NewFlagSet("profile save", flag.ContinueOnError)
+		flagSet.SetOutput(stderr)
+		description := flagSet.String("description", "", "profile description")
+		if parseErr := flagSet.Parse(args[2:]); parseErr != nil {
 			return fmt.Errorf("runProfile: %w", parseErr)
 		}
 		profile, createErr := app.useCase.CreateProfile(ctx, models.CreateProfileIn{
@@ -379,8 +298,8 @@ func runProfile(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 }
 
-func runAnalyze(ctx context.Context, stdout io.Writer) error {
-	app, err := newAppRuntime(ctx)
+func runAnalyze(ctx context.Context, stdout, stderr io.Writer) error {
+	app, err := newAppRuntime(ctx, stderr)
 	if err != nil {
 		return fmt.Errorf("runAnalyze: %w", err)
 	}
@@ -404,8 +323,8 @@ func runAnalyze(ctx context.Context, stdout io.Writer) error {
 	return nil
 }
 
-func runDoctor(ctx context.Context, stdout io.Writer) error {
-	app, err := newAppRuntime(ctx)
+func runDoctor(ctx context.Context, stdout, stderr io.Writer) error {
+	app, err := newAppRuntime(ctx, stderr)
 	if err != nil {
 		return fmt.Errorf("runDoctor: %w", err)
 	}
@@ -421,20 +340,20 @@ func runDoctor(ctx context.Context, stdout io.Writer) error {
 		_, _ = fmt.Fprintln(stdout, "No doctor issues found.")
 		return nil
 	}
-	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "SEVERITY\tKIND\tENTITY\tTITLE")
+	tabWriter := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tabWriter, "SEVERITY\tKIND\tENTITY\tTITLE")
 	for _, issue := range snapshot.DoctorSummary.Issues {
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", issue.Severity, issue.Kind, issue.EntityName, issue.Title)
+		_, _ = fmt.Fprintf(tabWriter, "%s\t%s\t%s\t%s\n", issue.Severity, issue.Kind, issue.EntityName, issue.Title)
 	}
-	_ = tw.Flush()
+	_ = tabWriter.Flush()
 	return nil
 }
 
-func runBackup(ctx context.Context, args []string, stdout io.Writer) error {
+func runBackup(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		return fmt.Errorf("runBackup: %w: subcommand required (list|restore)", models.ErrInvalidInput)
 	}
-	app, err := newAppRuntime(ctx)
+	app, err := newAppRuntime(ctx, stderr)
 	if err != nil {
 		return fmt.Errorf("runBackup: %w", err)
 	}
@@ -448,12 +367,12 @@ func runBackup(ctx context.Context, args []string, stdout io.Writer) error {
 		if listErr != nil {
 			return fmt.Errorf("runBackup: %w", listErr)
 		}
-		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-		_, _ = fmt.Fprintln(tw, "ID\tISSUE\tORIGINAL PATH\tCREATED")
+		tabWriter := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		_, _ = fmt.Fprintln(tabWriter, "ID\tISSUE\tORIGINAL PATH\tCREATED")
 		for _, record := range backups {
-			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", record.ID, record.IssueKind, record.OriginalPath, record.CreatedAt.Format(time.RFC3339))
+			_, _ = fmt.Fprintf(tabWriter, "%s\t%s\t%s\t%s\n", record.ID, record.IssueKind, record.OriginalPath, record.CreatedAt.Format(time.RFC3339))
 		}
-		_ = tw.Flush()
+		_ = tabWriter.Flush()
 		return nil
 	case "restore":
 		if len(args) < 2 {
@@ -468,39 +387,6 @@ func runBackup(ctx context.Context, args []string, stdout io.Writer) error {
 	default:
 		return fmt.Errorf("runBackup: unknown subcommand %q", args[0])
 	}
-}
-
-func resolveAppPaths() (appPaths, error) {
-	homeDir := strings.TrimSpace(os.Getenv("SKILLDECK_HOME"))
-	if homeDir == "" {
-		resolved, err := os.UserHomeDir()
-		if err != nil {
-			return appPaths{}, fmt.Errorf("resolveAppPaths: %w", err)
-		}
-		homeDir = resolved
-	}
-	dataRoot := filepath.Join(homeDir, ".local", "share", "skilldeck")
-	configRoot := filepath.Join(homeDir, ".config", "skilldeck")
-	return appPaths{
-		homeDir:        homeDir,
-		dbPath:         filepath.Join(dataRoot, "state.db"),
-		projectionsDir: filepath.Join(dataRoot, "projections"),
-		backupsDir:     filepath.Join(dataRoot, "backups"),
-		configPath:     filepath.Join(configRoot, "config.json"),
-		harnessesDir:   filepath.Join(configRoot, "harnesses"),
-	}, nil
-}
-
-func parseDocumentAdapter(kind models.EntityKind, raw string) (scanner.DocumentParseOutput, error) {
-	parsed, err := domain.ParseDocument(kind, raw)
-	if err != nil {
-		return scanner.DocumentParseOutput{}, fmt.Errorf("parseDocumentAdapter: %w", err)
-	}
-	return scanner.DocumentParseOutput{
-		Frontmatter: parsed.Frontmatter,
-		Body:        parsed.Body,
-		Blocks:      parsed.Blocks,
-	}, nil
 }
 
 func findEntityByNameOrID(entities []models.Entity, nameOrID string) (models.Entity, error) {
@@ -530,14 +416,14 @@ func descriptorSupportsMode(
 }
 
 func openURL(ctx context.Context, targetURL string) {
-	var cmd *exec.Cmd
+	var command *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.CommandContext(ctx, "open", targetURL)
+		command = exec.CommandContext(ctx, "open", targetURL)
 	case "windows":
-		cmd = exec.CommandContext(ctx, "rundll32", "url.dll,FileProtocolHandler", targetURL)
+		command = exec.CommandContext(ctx, "rundll32", "url.dll,FileProtocolHandler", targetURL)
 	default:
-		cmd = exec.CommandContext(ctx, "xdg-open", targetURL)
+		command = exec.CommandContext(ctx, "xdg-open", targetURL)
 	}
-	_ = cmd.Start()
+	_ = command.Start()
 }

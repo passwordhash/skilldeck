@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log"
 	"net/http"
 	"net/url"
 	"path"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/passwordhash/skilldeck/internal/catalog/models"
 )
+
+const maxRequestBodyBytes = 2 << 20
 
 type Server struct {
 	service  CatalogService
@@ -89,7 +92,7 @@ func (s *Server) handleGetEntityContent(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleSetPolicy(w http.ResponseWriter, r *http.Request) {
 	var input models.SetPolicyIn
-	if err := decodeJSON(r, &input); err != nil {
+	if err := decodeJSON(w, r, &input); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
@@ -103,21 +106,21 @@ func (s *Server) handleSetPolicy(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSetPoliciesBulk(w http.ResponseWriter, r *http.Request) {
 	var input models.BulkPolicyIn
-	if err := decodeJSON(r, &input); err != nil {
+	if err := decodeJSON(w, r, &input); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	results, err := s.service.SetPoliciesBulk(r.Context(), input)
+	result, err := s.service.SetPoliciesBulk(r.Context(), input)
 	if err != nil {
 		writeServiceError(w, err)
 		return
 	}
-	brokenIssues := []models.DoctorIssue{}
-	if len(results) > 0 && results[0].BrokenIssues != nil {
-		brokenIssues = results[0].BrokenIssues
+	brokenIssues := result.BrokenIssues
+	if brokenIssues == nil {
+		brokenIssues = []models.DoctorIssue{}
 	}
 	writeJSON(w, http.StatusOK, bulkPolicyResponse{
-		UpdatedCount: len(results),
+		UpdatedCount: result.UpdatedCount,
 		BrokenIssues: brokenIssues,
 	})
 }
@@ -136,7 +139,7 @@ func (s *Server) handleListProfiles(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateProfile(w http.ResponseWriter, r *http.Request) {
 	var input models.CreateProfileIn
-	if err := decodeJSON(r, &input); err != nil {
+	if err := decodeJSON(w, r, &input); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
@@ -193,7 +196,7 @@ func (s *Server) handleAnalyzeJev(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSaveEdgeOverride(w http.ResponseWriter, r *http.Request) {
 	var input models.EdgeOverride
-	if err := decodeJSON(r, &input); err != nil {
+	if err := decodeJSON(w, r, &input); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
@@ -216,7 +219,7 @@ func (s *Server) handleGetJevSettings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateJevSettings(w http.ResponseWriter, r *http.Request) {
 	var input models.JevConfig
-	if err := decodeJSON(r, &input); err != nil {
+	if err := decodeJSON(w, r, &input); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
@@ -230,7 +233,7 @@ func (s *Server) handleUpdateJevSettings(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleFixDoctorIssue(w http.ResponseWriter, r *http.Request) {
 	var input models.DoctorFixIn
-	if err := decodeJSON(r, &input); err != nil {
+	if err := decodeJSON(w, r, &input); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
@@ -292,8 +295,9 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(indexBytes)
 }
 
-func decodeJSON(r *http.Request, target any) error {
-	decoder := json.NewDecoder(r.Body)
+func decodeJSON(w http.ResponseWriter, r *http.Request, target any) error {
+	limitedBody := http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	decoder := json.NewDecoder(limitedBody)
 	return decoder.Decode(target)
 }
 
@@ -323,6 +327,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 	case errors.Is(err, models.ErrJevNotConfigured):
 		writeError(w, http.StatusUnprocessableEntity, "jev_not_configured", err.Error())
 	default:
-		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		log.Printf("httpapi: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 	}
 }

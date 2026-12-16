@@ -2,6 +2,7 @@ package domain
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/passwordhash/skilldeck/internal/catalog/models"
@@ -100,6 +101,7 @@ func DiagnoseCatalog(params DiagnoseParams) models.DoctorSummary {
 				Detail:           "multiple physical copies differ in content hash",
 				EntityID:         entity.ID,
 				EntityName:       entity.CanonicalName,
+				TargetPath:       findSplitBrainTargetPath(entity, entityMounts),
 				CanonicalPath:    entity.CanonicalPath,
 				SuggestedActions: []models.FixAction{models.FixActionRelinkToCanonical},
 			})
@@ -176,6 +178,38 @@ func hasSplitBrainDrift(mounts []models.MountInstance) bool {
 		hashes[mount.MountSHA256] = true
 	}
 	return physicalCount > 1 && len(hashes) > 1
+}
+
+func findSplitBrainTargetPath(entity models.Entity, mounts []models.MountInstance) string {
+	canonicalClean := filepath.Clean(entity.CanonicalPath)
+	canonicalDir := canonicalClean
+	if filepath.Base(canonicalClean) == "SKILL.md" {
+		canonicalDir = filepath.Dir(canonicalClean)
+	}
+	fallback := ""
+	for _, mount := range mounts {
+		if mount.IsSymlink || mount.IsBroken || mount.MountPath == "" {
+			continue
+		}
+		candidate := filepath.Clean(mount.MountPath)
+		if candidate == canonicalClean || candidate == canonicalDir {
+			continue
+		}
+		target := candidate
+		if entity.Kind == models.EntityKindSkill && filepath.Base(target) != "SKILL.md" {
+			target = filepath.Join(target, "SKILL.md")
+		}
+		if target == canonicalClean {
+			continue
+		}
+		if entity.ContentSHA256 != "" && mount.MountSHA256 != "" && mount.MountSHA256 != entity.ContentSHA256 {
+			return target
+		}
+		if fallback == "" {
+			fallback = target
+		}
+	}
+	return fallback
 }
 
 func findDuplicateGlobalMount(mounts []models.MountInstance) string {

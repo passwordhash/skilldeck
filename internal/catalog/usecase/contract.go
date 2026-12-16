@@ -60,6 +60,11 @@ type JevAnalyzer interface {
 	) (jev.CollisionAnalysisResult, error)
 }
 
+type JevConfigStore interface {
+	LoadConfig(ctx context.Context, configPath string) (models.JevConfig, error)
+	SaveConfig(ctx context.Context, configPath string, config models.JevConfig) error
+}
+
 type BackupService interface {
 	CreateBackup(ctx context.Context, params harnesses.CreateBackupParams) (models.BackupRecord, error)
 	RestoreBackup(ctx context.Context, record models.BackupRecord) error
@@ -71,6 +76,7 @@ type Dependencies struct {
 	SessionIndexer SessionScanner
 	Registry       *harnesses.Registry
 	JevClient      JevAnalyzer
+	ConfigStore    JevConfigStore
 	BackupManager  BackupService
 	ConfigPath     string
 	ProjectionRoot string

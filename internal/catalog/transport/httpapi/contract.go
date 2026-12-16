@@ -11,7 +11,7 @@ type CatalogService interface {
 	GetSnapshot(ctx context.Context, projectRoot string) (models.CatalogSnapshot, error)
 	GetEntityContent(ctx context.Context, entityID string) (models.EntityContentDetail, error)
 	SetPolicy(ctx context.Context, input models.SetPolicyIn) (models.SetPolicyOut, error)
-	SetPoliciesBulk(ctx context.Context, input models.BulkPolicyIn) ([]models.SetPolicyOut, error)
+	SetPoliciesBulk(ctx context.Context, input models.BulkPolicyIn) (models.BulkPolicyOut, error)
 	ListProfiles(ctx context.Context) ([]models.Profile, error)
 	CreateProfile(ctx context.Context, input models.CreateProfileIn) (models.Profile, error)
 	ApplyProfile(ctx context.Context, profileID string) (models.CatalogSnapshot, error)

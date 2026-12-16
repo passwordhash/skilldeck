@@ -31,6 +31,11 @@ type BulkPolicyIn struct {
 	Items []SetPolicyIn `json:"items"`
 }
 
+type BulkPolicyOut struct {
+	UpdatedCount int           `json:"updatedCount"`
+	BrokenIssues []DoctorIssue `json:"brokenIssues"`
+}
+
 type CreateProfileIn struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
