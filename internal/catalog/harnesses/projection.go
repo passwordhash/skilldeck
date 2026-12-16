@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/passwordhash/skilldeck/internal/catalog/models"
 	"gopkg.in/yaml.v3"
@@ -21,10 +20,22 @@ import (
 const originFileName = ".skilldeck-origin.json"
 
 type ProjectionOrigin struct {
-	CanonicalPath   string                `json:"canonicalPath"`
-	SourceMtimeUnix int64                 `json:"sourceMtimeUnix"`
-	Mode            models.VisibilityMode `json:"mode"`
-	HarnessID       models.HarnessID      `json:"harnessId"`
+	CanonicalPath      string                `json:"canonicalPath"`
+	SourceModifiedUnix int64                 `json:"sourceModifiedUnix"`
+	Mode               models.VisibilityMode `json:"mode"`
+	HarnessID          models.HarnessID      `json:"harnessId"`
+}
+
+type frontmatterSplit struct {
+	Frontmatter    string
+	Body           string
+	HasFrontmatter bool
+}
+
+type resolvedPathInfo struct {
+	RealPath  string
+	IsSymlink bool
+	IsBroken  bool
 }
 
 type ProjectionManager struct {
@@ -66,10 +77,10 @@ func (p *ProjectionManager) EnsurePiManualSkill(ctx context.Context, entity mode
 		return "", fmt.Errorf("EnsurePiManualSkill: %w", err)
 	}
 	origin := ProjectionOrigin{
-		CanonicalPath:   entity.CanonicalPath,
-		SourceMtimeUnix: info.ModTime().Unix(),
-		Mode:            models.VisibilityModeManual,
-		HarnessID:       models.HarnessPi,
+		CanonicalPath:      entity.CanonicalPath,
+		SourceModifiedUnix: info.ModTime().Unix(),
+		Mode:               models.VisibilityModeManual,
+		HarnessID:          models.HarnessPi,
 	}
 	if err := writeOriginFile(targetDir, origin); err != nil {
 		return "", fmt.Errorf("EnsurePiManualSkill: %w", err)
@@ -96,7 +107,14 @@ func (p *ProjectionManager) EnsureCodexManualSkill(ctx context.Context, targetSk
 	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
 		return "", fmt.Errorf("EnsureCodexManualSkill: %w", err)
 	}
-	openAIYAML := []byte("policy:\n  allow_implicit_invocation: false\n")
+	sourceAgentsDir := filepath.Join(sourceDir, "agents")
+	if err := linkAgentsSubdirEntries(sourceAgentsDir, agentsDir); err != nil {
+		return "", fmt.Errorf("EnsureCodexManualSkill: %w", err)
+	}
+	openAIYAML, err := mergeCodexOpenAIYAML(filepath.Join(sourceAgentsDir, "openai.yaml"))
+	if err != nil {
+		return "", fmt.Errorf("EnsureCodexManualSkill: %w", err)
+	}
 	if err := writeFileAtomic(filepath.Join(agentsDir, "openai.yaml"), openAIYAML, 0o644); err != nil {
 		return "", fmt.Errorf("EnsureCodexManualSkill: %w", err)
 	}
@@ -105,10 +123,10 @@ func (p *ProjectionManager) EnsureCodexManualSkill(ctx context.Context, targetSk
 		return "", fmt.Errorf("EnsureCodexManualSkill: %w", err)
 	}
 	origin := ProjectionOrigin{
-		CanonicalPath:   entity.CanonicalPath,
-		SourceMtimeUnix: info.ModTime().Unix(),
-		Mode:            models.VisibilityModeManual,
-		HarnessID:       models.HarnessCodex,
+		CanonicalPath:      entity.CanonicalPath,
+		SourceModifiedUnix: info.ModTime().Unix(),
+		Mode:               models.VisibilityModeManual,
+		HarnessID:          models.HarnessCodex,
 	}
 	if err := writeOriginFile(targetDir, origin); err != nil {
 		return "", fmt.Errorf("EnsureCodexManualSkill: %w", err)
@@ -128,6 +146,13 @@ func (p *ProjectionManager) RemoveProjection(ctx context.Context, dirPath string
 		return fmt.Errorf("RemoveProjection: %w", err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
+		linkTarget, readErr := os.Readlink(dirPath)
+		if readErr != nil {
+			return fmt.Errorf("RemoveProjection: %w", readErr)
+		}
+		if !p.isManagedSymlinkTarget(linkTarget) {
+			return nil
+		}
 		if err := os.Remove(dirPath); err != nil {
 			return fmt.Errorf("RemoveProjection: %w", err)
 		}
@@ -137,7 +162,7 @@ func (p *ProjectionManager) RemoveProjection(ctx context.Context, dirPath string
 		return nil
 	}
 	originPath := filepath.Join(dirPath, originFileName)
-	if _, err := os.Stat(originPath); err != nil {
+	if _, err := os.Lstat(originPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
@@ -145,6 +170,70 @@ func (p *ProjectionManager) RemoveProjection(ctx context.Context, dirPath string
 	}
 	if err := os.RemoveAll(dirPath); err != nil {
 		return fmt.Errorf("RemoveProjection: %w", err)
+	}
+	return nil
+}
+
+func (p *ProjectionManager) isManagedSymlinkTarget(linkTarget string) bool {
+	if p.projectionRoot != "" && isUnderRoot(linkTarget, p.projectionRoot) {
+		return true
+	}
+	if pathExists(filepath.Join(linkTarget, originFileName)) {
+		return true
+	}
+	if pathExists(filepath.Join(linkTarget, "SKILL.md")) {
+		return true
+	}
+	return !pathExists(linkTarget)
+}
+
+func mergeCodexOpenAIYAML(sourcePath string) ([]byte, error) {
+	document := make(map[string]any)
+	raw, err := os.ReadFile(sourcePath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("mergeCodexOpenAIYAML: %w", err)
+	}
+	if err == nil && strings.TrimSpace(string(raw)) != "" {
+		if unmarshalErr := yaml.Unmarshal(raw, &document); unmarshalErr != nil {
+			return nil, fmt.Errorf("mergeCodexOpenAIYAML: %w", unmarshalErr)
+		}
+		if document == nil {
+			document = make(map[string]any)
+		}
+	}
+	policyMap, ok := document["policy"].(map[string]any)
+	if !ok {
+		policyMap = make(map[string]any)
+	}
+	policyMap["allow_implicit_invocation"] = false
+	document["policy"] = policyMap
+	encoded, err := yaml.Marshal(document)
+	if err != nil {
+		return nil, fmt.Errorf("mergeCodexOpenAIYAML: %w", err)
+	}
+	return encoded, nil
+}
+
+func linkAgentsSubdirEntries(sourceAgentsDir, targetAgentsDir string) error {
+	sourceEntries, err := os.ReadDir(sourceAgentsDir)
+	expected := make(map[string]bool)
+	if err == nil {
+		for _, entry := range sourceEntries {
+			name := entry.Name()
+			if name == "openai.yaml" {
+				continue
+			}
+			expected[name] = true
+			if linkErr := ensureSymlink(filepath.Join(sourceAgentsDir, name), filepath.Join(targetAgentsDir, name)); linkErr != nil {
+				return fmt.Errorf("linkAgentsSubdirEntries: %w", linkErr)
+			}
+		}
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("linkAgentsSubdirEntries: %w", err)
+	}
+	if cleanErr := cleanOrphanedSymlinks(targetAgentsDir, expected, map[string]bool{"openai.yaml": true}); cleanErr != nil {
+		return fmt.Errorf("linkAgentsSubdirEntries: %w", cleanErr)
 	}
 	return nil
 }
@@ -165,6 +254,7 @@ func linkSiblingEntries(sourceDir, targetDir string, includeSkillMD bool) error 
 	if err != nil {
 		return fmt.Errorf("linkSiblingEntries: %w", err)
 	}
+	expected := make(map[string]bool, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
 		if name == originFileName {
@@ -176,10 +266,48 @@ func linkSiblingEntries(sourceDir, targetDir string, includeSkillMD bool) error 
 		if includeSkillMD && name == "agents" {
 			continue
 		}
+		expected[name] = true
 		sourcePath := filepath.Join(sourceDir, name)
 		targetPath := filepath.Join(targetDir, name)
 		if err := ensureSymlink(sourcePath, targetPath); err != nil {
 			return fmt.Errorf("linkSiblingEntries: %w", err)
+		}
+	}
+	reserved := map[string]bool{originFileName: true}
+	if !includeSkillMD {
+		reserved["SKILL.md"] = true
+	}
+	if includeSkillMD {
+		reserved["agents"] = true
+	}
+	if err := cleanOrphanedSymlinks(targetDir, expected, reserved); err != nil {
+		return fmt.Errorf("linkSiblingEntries: %w", err)
+	}
+	return nil
+}
+
+func cleanOrphanedSymlinks(targetDir string, expected, reserved map[string]bool) error {
+	existingEntries, err := os.ReadDir(targetDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cleanOrphanedSymlinks: %w", err)
+	}
+	for _, entry := range existingEntries {
+		name := entry.Name()
+		if expected[name] || reserved[name] {
+			continue
+		}
+		entryPath := filepath.Join(targetDir, name)
+		info, statErr := os.Lstat(entryPath)
+		if statErr != nil {
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if removeErr := os.Remove(entryPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				return fmt.Errorf("cleanOrphanedSymlinks: %w", removeErr)
+			}
 		}
 	}
 	return nil
@@ -225,10 +353,10 @@ func writeOriginFile(targetDir string, origin ProjectionOrigin) error {
 }
 
 func patchFrontmatterBool(content []byte, key string, value bool) ([]byte, error) {
-	frontmatter, body, hasFrontmatter := splitFrontmatter(string(content))
+	split := splitFrontmatter(string(content))
 	fields := make(map[string]any)
-	if hasFrontmatter && strings.TrimSpace(frontmatter) != "" {
-		if err := yaml.Unmarshal([]byte(frontmatter), &fields); err != nil {
+	if split.HasFrontmatter && strings.TrimSpace(split.Frontmatter) != "" {
+		if err := yaml.Unmarshal([]byte(split.Frontmatter), &fields); err != nil {
 			return nil, fmt.Errorf("patchFrontmatterBool: %w", err)
 		}
 	}
@@ -241,24 +369,31 @@ func patchFrontmatterBool(content []byte, key string, value bool) ([]byte, error
 	builder.WriteString("---\n")
 	builder.Write(encoded)
 	builder.WriteString("---\n")
-	builder.WriteString(strings.TrimPrefix(body, "\n"))
+	builder.WriteString(strings.TrimPrefix(split.Body, "\n"))
 	return []byte(builder.String()), nil
 }
 
-func splitFrontmatter(raw string) (string, string, bool) {
+func splitFrontmatter(raw string) frontmatterSplit {
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
 	if !strings.HasPrefix(normalized, "---\n") {
-		return "", raw, false
+		return frontmatterSplit{Body: raw}
 	}
 	rest := normalized[4:]
 	index := strings.Index(rest, "\n---\n")
 	if index >= 0 {
-		return rest[:index], rest[index+5:], true
+		return frontmatterSplit{
+			Frontmatter:    rest[:index],
+			Body:           rest[index+5:],
+			HasFrontmatter: true,
+		}
 	}
 	if strings.HasSuffix(rest, "\n---") {
-		return rest[:len(rest)-4], "", true
+		return frontmatterSplit{
+			Frontmatter:    rest[:len(rest)-4],
+			HasFrontmatter: true,
+		}
 	}
-	return "", raw, false
+	return frontmatterSplit{Body: raw}
 }
 
 func writeFileAtomic(targetPath string, content []byte, perm os.FileMode) error {
@@ -307,17 +442,17 @@ func fileSHA256(filePath string) string {
 	return hex.EncodeToString(hasher.Sum(nil))
 }
 
-func resolveRealPath(targetPath string) (string, bool, bool) {
+func resolveRealPath(targetPath string) resolvedPathInfo {
 	info, err := os.Lstat(targetPath)
 	if err != nil {
-		return targetPath, false, true
+		return resolvedPathInfo{RealPath: targetPath, IsBroken: true}
 	}
 	isSymlink := info.Mode()&os.ModeSymlink != 0
 	resolved, err := filepath.EvalSymlinks(targetPath)
 	if err != nil {
-		return targetPath, isSymlink, true
+		return resolvedPathInfo{RealPath: targetPath, IsSymlink: isSymlink, IsBroken: true}
 	}
-	return resolved, isSymlink, false
+	return resolvedPathInfo{RealPath: resolved, IsSymlink: isSymlink}
 }
 
 func pathExists(targetPath string) bool {
@@ -340,160 +475,4 @@ func uniqueSortedStrings(items []string) []string {
 	}
 	sort.Strings(result)
 	return result
-}
-
-func scanJSONLSessions(ctx context.Context, rootDir string, harnessID models.HarnessID, since time.Time) ([]models.SessionActivation, error) {
-	if !pathExists(rootDir) {
-		return nil, nil
-	}
-	activations := make([]models.SessionActivation, 0)
-	err := filepath.WalkDir(rootDir, func(path string, entry os.DirEntry, walkErr error) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if walkErr != nil {
-			return nil
-		}
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return nil
-		}
-		if !since.IsZero() && info.ModTime().Before(since) {
-			return nil
-		}
-		found := parseSessionJSONL(path, harnessID, info.ModTime())
-		activations = append(activations, found...)
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("scanJSONLSessions: %w", err)
-	}
-	return activations, nil
-}
-
-func parseSessionJSONL(filePath string, harnessID models.HarnessID, fallbackTime time.Time) []models.SessionActivation {
-	raw, err := os.ReadFile(filePath)
-	if err != nil {
-		return nil
-	}
-	lines := strings.Split(string(raw), "\n")
-	results := make([]models.SessionActivation, 0)
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		var record map[string]any
-		if err := json.Unmarshal([]byte(trimmed), &record); err != nil {
-			continue
-		}
-		slug := firstStringField(record, "skill", "entitySlug", "slug", "prompt")
-		if slug == "" {
-			continue
-		}
-		kind := models.EntityKindSkill
-		if rawKind := firstStringField(record, "entityKind", "kind"); rawKind != "" {
-			if parsed, err := models.ParseEntityKind(rawKind); err == nil {
-				kind = parsed
-			}
-		}
-		activatedAt := fallbackTime
-		if rawTimestamp := firstStringField(record, "timestamp", "activatedAt"); rawTimestamp != "" {
-			if parsedTime, err := time.Parse(time.RFC3339, rawTimestamp); err == nil {
-				activatedAt = parsedTime
-			}
-		}
-		explicit, _ := record["explicit"].(bool)
-		results = append(results, models.SessionActivation{
-			EntitySlug:  slug,
-			EntityPath:  firstStringField(record, "path", "entityPath"),
-			EntityKind:  kind,
-			HarnessID:   harnessID,
-			ProjectHint: firstStringField(record, "cwd", "projectRoot", "projectHint"),
-			SessionFile: filePath,
-			ActivatedAt: activatedAt,
-			Explicit:    explicit,
-		})
-	}
-	return results
-}
-
-func firstStringField(record map[string]any, keys ...string) string {
-	for _, key := range keys {
-		if value, ok := record[key].(string); ok && strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
-		}
-	}
-	return ""
-}
-
-func resolvePolicySlugs(harnessID models.HarnessID, params ResolveContextParams) ([]string, []string, []string) {
-	policyByEntity := make(map[string]models.VisibilityMode)
-	for _, rule := range params.Policies {
-		if rule.HarnessID != harnessID {
-			continue
-		}
-		switch rule.Scope {
-		case models.PolicyScopeGlobal:
-			if _, exists := policyByEntity[rule.EntityID]; !exists {
-				policyByEntity[rule.EntityID] = rule.DesiredMode
-			}
-		case models.PolicyScopeProject:
-			if rule.ProjectRoot == params.ProjectRoot {
-				policyByEntity[rule.EntityID] = rule.DesiredMode
-			}
-		}
-	}
-	autoSlugs := make([]string, 0)
-	manualSlugs := make([]string, 0)
-	offSlugs := make([]string, 0)
-	for _, entity := range params.Entities {
-		mode, exists := policyByEntity[entity.ID]
-		if !exists {
-			mode = models.VisibilityModeAuto
-		}
-		switch mode {
-		case models.VisibilityModeAuto:
-			autoSlugs = append(autoSlugs, entity.CanonicalName)
-		case models.VisibilityModeManual:
-			manualSlugs = append(manualSlugs, entity.CanonicalName)
-		case models.VisibilityModeOff:
-			offSlugs = append(offSlugs, entity.CanonicalName)
-		}
-	}
-	return uniqueSortedStrings(autoSlugs), uniqueSortedStrings(manualSlugs), uniqueSortedStrings(offSlugs)
-}
-
-func ancestorInstructionFiles(projectRoot, stopDir, fileName string) []string {
-	if projectRoot == "" {
-		return nil
-	}
-	cleanProject := filepath.Clean(projectRoot)
-	cleanStop := filepath.Clean(stopDir)
-	collected := make([]string, 0)
-	current := filepath.Dir(cleanProject)
-	for {
-		if current == "" || current == "." {
-			break
-		}
-		candidate := filepath.Join(current, fileName)
-		if pathExists(candidate) {
-			collected = append(collected, candidate)
-		}
-		if current == cleanStop {
-			break
-		}
-		parent := filepath.Dir(current)
-		if parent == current {
-			break
-		}
-		current = parent
-	}
-	for left, right := 0, len(collected)-1; left < right; left, right = left+1, right-1 {
-		collected[left], collected[right] = collected[right], collected[left]
-	}
-	return collected
 }

@@ -2,6 +2,8 @@ import {
   type ExtensionAPI,
   type ExtensionCommandContext,
   type ExtensionContext,
+  type InputEvent,
+  type SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -9,13 +11,10 @@ import { basename, join } from "node:path";
 
 interface ProjectionOrigin {
   canonicalPath: string;
-  sourceMtimeUnix: number;
+  sourceModifiedUnix?: number;
+  sourceMtimeUnix?: number;
   mode: string;
   harnessId: string;
-}
-
-interface InputEvent {
-  text?: string;
 }
 
 const ORIGIN_FILE = ".skilldeck-origin.json";
@@ -27,24 +26,66 @@ function patchDisableModelInvocation(content: string): string {
     return `---\n${DISABLE_MODEL_FLAG}\n---\n${normalized}`;
   }
   const rest = normalized.slice(4);
-  const endIdx = rest.indexOf("\n---\n");
-  if (endIdx < 0) {
-    return `---\n${DISABLE_MODEL_FLAG}\n---\n${normalized}`;
+  const endIndex = rest.indexOf("\n---\n");
+  if (endIndex >= 0) {
+    const frontmatter = rest.slice(0, endIndex);
+    const body = rest.slice(endIndex + 5);
+    const lines = frontmatter
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("disable-model-invocation:"));
+    lines.push(DISABLE_MODEL_FLAG);
+    return `---\n${lines.join("\n")}\n---\n${body}`;
   }
-  const frontmatter = rest.slice(0, endIdx);
-  const body = rest.slice(endIdx + 5);
-  const lines = frontmatter
-    .split("\n")
-    .filter((line) => !line.trim().startsWith("disable-model-invocation:"));
-  lines.push(DISABLE_MODEL_FLAG);
-  return `---\n${lines.join("\n")}\n---\n${body}`;
+  if (rest.endsWith("\n---")) {
+    const frontmatter = rest.slice(0, -4);
+    const lines = frontmatter
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("disable-model-invocation:"));
+    lines.push(DISABLE_MODEL_FLAG);
+    return `---\n${lines.join("\n")}\n---\n`;
+  }
+  return `---\n${DISABLE_MODEL_FLAG}\n---\n${normalized}`;
 }
 
-async function resolveSourceSkillPath(canonicalPath: string): Promise<string> {
+function resolveSourceSkillPath(canonicalPath: string): string {
   if (basename(canonicalPath) === "SKILL.md") {
     return canonicalPath;
   }
   return join(canonicalPath, "SKILL.md");
+}
+
+function resolveProjectionRoots(): string[] {
+  const roots = [
+    join(
+      homedir(),
+      ".local",
+      "share",
+      "skilldeck",
+      "projections",
+      "pi",
+      "skills",
+    ),
+  ];
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  if (agentDir && agentDir.trim() !== "") {
+    roots.push(join(agentDir.trim(), "projections", "skills"));
+  }
+  return roots;
+}
+
+function extractCommandSlug(rawText: string): string {
+  const firstToken = rawText.split(/\s+/)[0] ?? "";
+  if (!firstToken.startsWith("/")) {
+    return "";
+  }
+  const withoutSlash = firstToken.slice(1).trim();
+  if (withoutSlash === "" || withoutSlash === "skilldeck") {
+    return "";
+  }
+  if (withoutSlash.startsWith("skill:")) {
+    return "";
+  }
+  return withoutSlash;
 }
 
 async function refreshProjectionDir(projectionDir: string): Promise<void> {
@@ -64,15 +105,17 @@ async function refreshProjectionDir(projectionDir: string): Promise<void> {
   if (!origin.canonicalPath) {
     return;
   }
-  const sourceSkillPath = await resolveSourceSkillPath(origin.canonicalPath);
+  const sourceSkillPath = resolveSourceSkillPath(origin.canonicalPath);
   let sourceStats;
   try {
     sourceStats = await stat(sourceSkillPath);
   } catch {
     return;
   }
-  const currentMtimeUnix = Math.floor(sourceStats.mtimeMs / 1000);
-  if (currentMtimeUnix === origin.sourceMtimeUnix) {
+  const currentModifiedUnix = Math.floor(sourceStats.mtimeMs / 1000);
+  const recordedModifiedUnix =
+    origin.sourceModifiedUnix ?? origin.sourceMtimeUnix ?? 0;
+  if (currentModifiedUnix === recordedModifiedUnix) {
     return;
   }
   const sourceContent = await readFile(sourceSkillPath, "utf8");
@@ -80,7 +123,7 @@ async function refreshProjectionDir(projectionDir: string): Promise<void> {
   await writeFile(join(projectionDir, "SKILL.md"), patched, "utf8");
   const updatedOrigin: ProjectionOrigin = {
     canonicalPath: origin.canonicalPath,
-    sourceMtimeUnix: currentMtimeUnix,
+    sourceModifiedUnix: currentModifiedUnix,
     mode: origin.mode,
     harnessId: origin.harnessId,
   };
@@ -92,46 +135,57 @@ async function refreshProjectionDir(projectionDir: string): Promise<void> {
 }
 
 async function syncStaleProjections(): Promise<void> {
-  const projectionsRoot = join(
-    homedir(),
-    ".local",
-    "share",
-    "skilldeck",
-    "projections",
-    "pi",
-    "skills",
-  );
-  let entries: string[];
-  try {
-    entries = await readdir(projectionsRoot);
-  } catch {
-    return;
+  const roots = resolveProjectionRoots();
+  for (const projectionsRoot of roots) {
+    let entries: string[];
+    try {
+      entries = await readdir(projectionsRoot);
+    } catch {
+      continue;
+    }
+    await Promise.all(
+      entries.map((entry) =>
+        refreshProjectionDir(join(projectionsRoot, entry)),
+      ),
+    );
   }
-  await Promise.all(
-    entries.map((entry) => refreshProjectionDir(join(projectionsRoot, entry))),
-  );
 }
 
 export default function skilldeckBridgeExtension(pi: ExtensionAPI): void {
-  pi.on("session_start", async (_event: unknown, _ctx: ExtensionContext): Promise<void> => {
-    await syncStaleProjections();
-  });
+  pi.on(
+    "session_start",
+    async (
+      _event: SessionStartEvent,
+      _ctx: ExtensionContext,
+    ): Promise<void> => {
+      await syncStaleProjections();
+    },
+  );
 
   pi.on("input", (event: InputEvent): void => {
     const rawText = typeof event.text === "string" ? event.text.trim() : "";
     if (!rawText.startsWith("/")) {
       return;
     }
-    const commandToken = rawText.split(/\s+/)[0] ?? "";
-    if (commandToken === "/skilldeck") {
+    const slug = extractCommandSlug(rawText);
+    if (slug === "") {
       return;
     }
-    pi.appendEntry("skilldeck:prompt", { raw: rawText });
+    pi.appendEntry("skilldeck:prompt", {
+      slug,
+      name: slug,
+      prompt: slug,
+      raw: rawText,
+      explicit: true,
+    });
   });
 
   pi.registerCommand("skilldeck", {
     description: "Inspect SkillDeck status or reload Pi projections",
-    handler: async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
+    handler: async (
+      args: string,
+      ctx: ExtensionCommandContext,
+    ): Promise<void> => {
       const subcommand = args.trim().split(/\s+/)[0] ?? "status";
       switch (subcommand) {
         case "reload": {

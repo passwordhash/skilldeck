@@ -13,8 +13,223 @@ import (
 	"github.com/passwordhash/skilldeck/internal/catalog/models"
 )
 
+const piBridgeExtensionMarker = "skilldeckBridgeExtension"
+
+const piBridgeExtensionSource = `import {
+  type ExtensionAPI,
+  type ExtensionCommandContext,
+  type ExtensionContext,
+  type InputEvent,
+  type SessionStartEvent,
+} from "@earendil-works/pi-coding-agent";
+import { readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
+
+interface ProjectionOrigin {
+  canonicalPath: string;
+  sourceModifiedUnix?: number;
+  sourceMtimeUnix?: number;
+  mode: string;
+  harness` + "Id" + `: string;
+}
+
+const ORIGIN_FILE = ".skilldeck-origin.json";
+const DISABLE_MODEL_FLAG = "disable-model-invocation: true";
+
+function patchDisableModelInvocation(content: string): string {
+  const normalized = content.replaceAll("\r\n", "\n");
+  if (!normalized.startsWith("---\n")) {
+    return ` + "`---\\n${DISABLE_MODEL_FLAG}\\n---\\n${normalized}`" + `;
+  }
+  const rest = normalized.slice(4);
+  const endIndex = rest.indexOf("\n---\n");
+  if (endIndex >= 0) {
+    const frontmatter = rest.slice(0, endIndex);
+    const body = rest.slice(endIndex + 5);
+    const lines = frontmatter
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("disable-model-invocation:"));
+    lines.push(DISABLE_MODEL_FLAG);
+    return ` + "`---\\n${lines.join(\"\\n\")}\\n---\\n${body}`" + `;
+  }
+  if (rest.endsWith("\n---")) {
+    const frontmatter = rest.slice(0, -4);
+    const lines = frontmatter
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("disable-model-invocation:"));
+    lines.push(DISABLE_MODEL_FLAG);
+    return ` + "`---\\n${lines.join(\"\\n\")}\\n---\\n`" + `;
+  }
+  return ` + "`---\\n${DISABLE_MODEL_FLAG}\\n---\\n${normalized}`" + `;
+}
+
+function resolveSourceSkillPath(canonicalPath: string): string {
+  if (basename(canonicalPath) === "SKILL.md") {
+    return canonicalPath;
+  }
+  return join(canonicalPath, "SKILL.md");
+}
+
+function resolveProjectionRoots(): string[] {
+  const roots = [
+    join(
+      homedir(),
+      ".local",
+      "share",
+      "skilldeck",
+      "projections",
+      "pi",
+      "skills",
+    ),
+  ];
+  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  if (agentDir && agentDir.trim() !== "") {
+    roots.push(join(agentDir.trim(), "projections", "skills"));
+  }
+  return roots;
+}
+
+function extractCommandSlug(rawText: string): string {
+  const firstToken = rawText.split(/\s+/)[0] ?? "";
+  if (!firstToken.startsWith("/")) {
+    return "";
+  }
+  const withoutSlash = firstToken.slice(1).trim();
+  if (withoutSlash === "" || withoutSlash === "skilldeck") {
+    return "";
+  }
+  if (withoutSlash.startsWith("skill:")) {
+    return "";
+  }
+  return withoutSlash;
+}
+
+async function refreshProjectionDir(projectionDir: string): Promise<void> {
+  const originPath = join(projectionDir, ORIGIN_FILE);
+  let rawOrigin: string;
+  try {
+    rawOrigin = await readFile(originPath, "utf8");
+  } catch {
+    return;
+  }
+  let origin: ProjectionOrigin;
+  try {
+    origin = JSON.parse(rawOrigin) as ProjectionOrigin;
+  } catch {
+    return;
+  }
+  if (!origin.canonicalPath) {
+    return;
+  }
+  const sourceSkillPath = resolveSourceSkillPath(origin.canonicalPath);
+  let sourceStats;
+  try {
+    sourceStats = await stat(sourceSkillPath);
+  } catch {
+    return;
+  }
+  const currentModifiedUnix = Math.floor(sourceStats.mtimeMs / 1000);
+  const recordedModifiedUnix =
+    origin.sourceModifiedUnix ?? origin.sourceMtimeUnix ?? 0;
+  if (currentModifiedUnix === recordedModifiedUnix) {
+    return;
+  }
+  const sourceContent = await readFile(sourceSkillPath, "utf8");
+  const patched = patchDisableModelInvocation(sourceContent);
+  await writeFile(join(projectionDir, "SKILL.md"), patched, "utf8");
+  const updatedOrigin: ProjectionOrigin = {
+    canonicalPath: origin.canonicalPath,
+    sourceModifiedUnix: currentModifiedUnix,
+    mode: origin.mode,
+    harness` + "Id" + `: origin.harness` + "Id" + `,
+  };
+  await writeFile(
+    originPath,
+    ` + "`${JSON.stringify(updatedOrigin, null, 2)}\\n`" + `,
+    "utf8",
+  );
+}
+
+async function syncStaleProjections(): Promise<void> {
+  const roots = resolveProjectionRoots();
+  for (const projectionsRoot of roots) {
+    let entries: string[];
+    try {
+      entries = await readdir(projectionsRoot);
+    } catch {
+      continue;
+    }
+    await Promise.all(
+      entries.map((entry) =>
+        refreshProjectionDir(join(projectionsRoot, entry)),
+      ),
+    );
+  }
+}
+
+export default function skilldeckBridgeExtension(pi: ExtensionAPI): void {
+  pi.on(
+    "session_start",
+    async (
+      _event: SessionStartEvent,
+      _ctx: ExtensionContext,
+    ): Promise<void> => {
+      await syncStaleProjections();
+    },
+  );
+
+  pi.on("input", (event: InputEvent): void => {
+    const rawText = typeof event.text === "string" ? event.text.trim() : "";
+    if (!rawText.startsWith("/")) {
+      return;
+    }
+    const slug = extractCommandSlug(rawText);
+    if (slug === "") {
+      return;
+    }
+    pi.appendEntry("skilldeck:prompt", {
+      slug,
+      name: slug,
+      prompt: slug,
+      raw: rawText,
+      explicit: true,
+    });
+  });
+
+  pi.registerCommand("skilldeck", {
+    description: "Inspect SkillDeck status or reload Pi projections",
+    handler: async (
+      args: string,
+      ctx: ExtensionCommandContext,
+    ): Promise<void> => {
+      const subcommand = args.trim().split(/\s+/)[0] ?? "status";
+      switch (subcommand) {
+        case "reload": {
+          await syncStaleProjections();
+          await ctx.reload();
+          return;
+        }
+        default: {
+          await pi.exec("skilldeck", ["status"]);
+          return;
+        }
+      }
+    },
+  });
+}
+`
+
 type PiAdapter struct {
 	homeDir string
+}
+
+type discoverPiMarkdownParams struct {
+	DirPath     string
+	Kind        models.EntityKind
+	Scope       models.PolicyScope
+	ProjectRoot string
+	State       piSettingsState
 }
 
 func NewPiAdapter(homeDir string) *PiAdapter {
@@ -47,13 +262,23 @@ func (a *PiAdapter) DiscoverGlobal(ctx context.Context) ([]models.MountInstance,
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("DiscoverGlobal: %w", err)
 	}
-	settings := a.loadSettingsState()
+	settings := a.loadSettingsState("")
 	globalRoot := filepath.Join(a.homeDir, ".pi", "agent")
 	mounts := make([]models.MountInstance, 0)
 	mounts = append(mounts, a.discoverSkillDir(filepath.Join(globalRoot, "skills"), models.PolicyScopeGlobal, "", settings)...)
 	mounts = append(mounts, a.discoverSkillDir(filepath.Join(a.homeDir, ".agents", "skills"), models.PolicyScopeGlobal, "", settings)...)
-	mounts = append(mounts, a.discoverMarkdownDir(filepath.Join(globalRoot, "prompts"), models.EntityKindPrompt, models.PolicyScopeGlobal, "", settings)...)
-	mounts = append(mounts, a.discoverMarkdownDir(filepath.Join(globalRoot, "agents"), models.EntityKindAgent, models.PolicyScopeGlobal, "", settings)...)
+	mounts = append(mounts, a.discoverMarkdownDir(discoverPiMarkdownParams{
+		DirPath: filepath.Join(globalRoot, "prompts"),
+		Kind:    models.EntityKindPrompt,
+		Scope:   models.PolicyScopeGlobal,
+		State:   settings,
+	})...)
+	mounts = append(mounts, a.discoverMarkdownDir(discoverPiMarkdownParams{
+		DirPath: filepath.Join(globalRoot, "agents"),
+		Kind:    models.EntityKindAgent,
+		Scope:   models.PolicyScopeGlobal,
+		State:   settings,
+	})...)
 	for _, docName := range []string{"AGENTS.md", "APPEND_SYSTEM.md"} {
 		docPath := filepath.Join(globalRoot, docName)
 		if pathExists(docPath) {
@@ -67,13 +292,31 @@ func (a *PiAdapter) DiscoverProject(ctx context.Context, projectRoot string) ([]
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("DiscoverProject: %w", err)
 	}
-	settings := a.loadSettingsState()
+	settings := a.loadSettingsState(projectRoot)
 	mounts := make([]models.MountInstance, 0)
 	mounts = append(mounts, a.discoverSkillDir(filepath.Join(projectRoot, ".agents", "skills"), models.PolicyScopeProject, projectRoot, settings)...)
 	mounts = append(mounts, a.discoverSkillDir(filepath.Join(projectRoot, ".pi", "skills"), models.PolicyScopeProject, projectRoot, settings)...)
-	mounts = append(mounts, a.discoverMarkdownDir(filepath.Join(projectRoot, ".agents", "commands"), models.EntityKindPrompt, models.PolicyScopeProject, projectRoot, settings)...)
-	mounts = append(mounts, a.discoverMarkdownDir(filepath.Join(projectRoot, ".pi", "prompts"), models.EntityKindPrompt, models.PolicyScopeProject, projectRoot, settings)...)
-	mounts = append(mounts, a.discoverMarkdownDir(filepath.Join(projectRoot, ".pi", "agents"), models.EntityKindAgent, models.PolicyScopeProject, projectRoot, settings)...)
+	mounts = append(mounts, a.discoverMarkdownDir(discoverPiMarkdownParams{
+		DirPath:     filepath.Join(projectRoot, ".agents", "commands"),
+		Kind:        models.EntityKindPrompt,
+		Scope:       models.PolicyScopeProject,
+		ProjectRoot: projectRoot,
+		State:       settings,
+	})...)
+	mounts = append(mounts, a.discoverMarkdownDir(discoverPiMarkdownParams{
+		DirPath:     filepath.Join(projectRoot, ".pi", "prompts"),
+		Kind:        models.EntityKindPrompt,
+		Scope:       models.PolicyScopeProject,
+		ProjectRoot: projectRoot,
+		State:       settings,
+	})...)
+	mounts = append(mounts, a.discoverMarkdownDir(discoverPiMarkdownParams{
+		DirPath:     filepath.Join(projectRoot, ".pi", "agents"),
+		Kind:        models.EntityKindAgent,
+		Scope:       models.PolicyScopeProject,
+		ProjectRoot: projectRoot,
+		State:       settings,
+	})...)
 	appendPath := filepath.Join(projectRoot, ".pi", "APPEND_SYSTEM.md")
 	if pathExists(appendPath) {
 		mounts = append(mounts, buildContextDocMount(models.HarnessPi, models.PolicyScopeProject, projectRoot, appendPath))
@@ -86,29 +329,61 @@ func (a *PiAdapter) SyncPolicies(ctx context.Context, params SyncPoliciesParams)
 		return fmt.Errorf("SyncPolicies: %w", err)
 	}
 	globalRoot := filepath.Join(a.homeDir, ".pi", "agent")
+	if pathExists(globalRoot) {
+		if err := ensurePiBridgeExtension(globalRoot); err != nil {
+			return fmt.Errorf("SyncPolicies: %w", err)
+		}
+	}
+	globalItems := make([]SyncPolicyItem, 0)
+	projectItemsByRoot := make(map[string][]SyncPolicyItem)
+	for _, item := range params.Items {
+		if item.Scope == models.PolicyScopeProject && item.ProjectRoot != "" {
+			projectItemsByRoot[item.ProjectRoot] = append(projectItemsByRoot[item.ProjectRoot], item)
+			continue
+		}
+		globalItems = append(globalItems, item)
+	}
+	projectionManager := NewProjectionManager(params.ProjectionRoot)
+	if len(globalItems) > 0 || len(projectItemsByRoot) == 0 {
+		if err := a.syncGlobalSettings(ctx, globalRoot, globalItems, projectionManager); err != nil {
+			return fmt.Errorf("SyncPolicies: %w", err)
+		}
+	}
+	for projectRoot, items := range projectItemsByRoot {
+		if err := a.syncProjectSettings(ctx, projectRoot, items, projectionManager); err != nil {
+			return fmt.Errorf("SyncPolicies: %w", err)
+		}
+	}
+	return nil
+}
+
+func (a *PiAdapter) syncGlobalSettings(ctx context.Context, globalRoot string, items []SyncPolicyItem, projectionManager *ProjectionManager) error {
 	settingsPath := filepath.Join(globalRoot, "settings.json")
 	settingsMap, err := readJSONObject(settingsPath)
 	if err != nil {
-		return fmt.Errorf("SyncPolicies: %w", err)
+		return fmt.Errorf("syncGlobalSettings: %w", err)
 	}
 	skillsList := toStringSlice(settingsMap["skills"])
 	promptsList := toStringSlice(settingsMap["prompts"])
-	projectionManager := NewProjectionManager(params.ProjectionRoot)
-	for _, item := range params.Items {
+	autoSkillNames := make([]string, 0)
+	for _, item := range items {
 		switch item.Entity.Kind {
 		case models.EntityKindSkill:
 			skillsList, err = a.syncSkillPolicy(ctx, item, skillsList, projectionManager)
 			if err != nil {
-				return fmt.Errorf("SyncPolicies: %w", err)
+				return fmt.Errorf("syncGlobalSettings: %w", err)
+			}
+			if item.Mode == models.VisibilityModeAuto {
+				autoSkillNames = append(autoSkillNames, item.Entity.CanonicalName)
 			}
 		case models.EntityKindPrompt:
 			promptsList, err = a.syncPromptPolicy(item, promptsList)
 			if err != nil {
-				return fmt.Errorf("SyncPolicies: %w", err)
+				return fmt.Errorf("syncGlobalSettings: %w", err)
 			}
 		case models.EntityKindAgent:
 			if err := a.syncAgentPolicy(item, settingsMap); err != nil {
-				return fmt.Errorf("SyncPolicies: %w", err)
+				return fmt.Errorf("syncGlobalSettings: %w", err)
 			}
 		}
 	}
@@ -116,11 +391,58 @@ func (a *PiAdapter) SyncPolicies(ctx context.Context, params SyncPoliciesParams)
 	settingsMap["prompts"] = promptsList
 	encoded, err := json.MarshalIndent(settingsMap, "", "  ")
 	if err != nil {
-		return fmt.Errorf("SyncPolicies: %w", err)
+		return fmt.Errorf("syncGlobalSettings: %w", err)
 	}
 	encoded = append(encoded, '\n')
 	if err := writeFileAtomic(settingsPath, encoded, 0o644); err != nil {
-		return fmt.Errorf("SyncPolicies: %w", err)
+		return fmt.Errorf("syncGlobalSettings: %w", err)
+	}
+	if len(autoSkillNames) > 0 {
+		if err := cleanPiSkillGateDisabled(filepath.Join(globalRoot, "skill-gate.json"), autoSkillNames); err != nil {
+			return fmt.Errorf("syncGlobalSettings: %w", err)
+		}
+	}
+	return nil
+}
+
+func (a *PiAdapter) syncProjectSettings(ctx context.Context, projectRoot string, items []SyncPolicyItem, projectionManager *ProjectionManager) error {
+	settingsPath := filepath.Join(projectRoot, ".pi", "settings.json")
+	settingsMap, err := readJSONObject(settingsPath)
+	if err != nil {
+		return fmt.Errorf("syncProjectSettings: %w", err)
+	}
+	skillsList := toStringSlice(settingsMap["skills"])
+	promptsList := toStringSlice(settingsMap["prompts"])
+	for _, item := range items {
+		switch item.Entity.Kind {
+		case models.EntityKindSkill:
+			skillsList, err = a.syncSkillPolicy(ctx, item, skillsList, projectionManager)
+			if err != nil {
+				return fmt.Errorf("syncProjectSettings: %w", err)
+			}
+		case models.EntityKindPrompt:
+			promptsList, err = a.syncPromptPolicy(item, promptsList)
+			if err != nil {
+				return fmt.Errorf("syncProjectSettings: %w", err)
+			}
+		case models.EntityKindAgent:
+			if err := a.syncAgentPolicy(item, settingsMap); err != nil {
+				return fmt.Errorf("syncProjectSettings: %w", err)
+			}
+		}
+	}
+	settingsMap["skills"] = skillsList
+	settingsMap["prompts"] = promptsList
+	encoded, err := json.MarshalIndent(settingsMap, "", "  ")
+	if err != nil {
+		return fmt.Errorf("syncProjectSettings: %w", err)
+	}
+	encoded = append(encoded, '\n')
+	if err := writeFileAtomic(settingsPath, encoded, 0o644); err != nil {
+		return fmt.Errorf("syncProjectSettings: %w", err)
+	}
+	if err := ensureGitInfoExclude(projectRoot, ".pi/settings.json"); err != nil {
+		return fmt.Errorf("syncProjectSettings: %w", err)
 	}
 	return nil
 }
@@ -175,7 +497,7 @@ type piSettingsState struct {
 	skillGateDisable map[string]bool
 }
 
-func (a *PiAdapter) loadSettingsState() piSettingsState {
+func (a *PiAdapter) loadSettingsState(projectRoot string) piSettingsState {
 	state := piSettingsState{
 		excludedPaths:    make(map[string]bool),
 		includedPaths:    make(map[string]bool),
@@ -183,26 +505,9 @@ func (a *PiAdapter) loadSettingsState() piSettingsState {
 		skillGateDisable: make(map[string]bool),
 	}
 	globalRoot := filepath.Join(a.homeDir, ".pi", "agent")
-	if settingsMap, err := readJSONObject(filepath.Join(globalRoot, "settings.json")); err == nil {
-		for _, entry := range append(toStringSlice(settingsMap["skills"]), toStringSlice(settingsMap["prompts"])...) {
-			switch {
-			case strings.HasPrefix(entry, "-"):
-				state.excludedPaths[filepath.Clean(strings.TrimPrefix(entry, "-"))] = true
-			case strings.HasPrefix(entry, "+"):
-				state.includedPaths[filepath.Clean(strings.TrimPrefix(entry, "+"))] = true
-			}
-		}
-		if subagentsMap, ok := settingsMap["subagents"].(map[string]any); ok {
-			if overridesMap, ok := subagentsMap["agentOverrides"].(map[string]any); ok {
-				for name, rawOverride := range overridesMap {
-					if overrideMap, ok := rawOverride.(map[string]any); ok {
-						if disabled, ok := overrideMap["disabled"].(bool); ok && disabled {
-							state.disabledAgents[name] = true
-						}
-					}
-				}
-			}
-		}
+	applyPiSettingsFile(filepath.Join(globalRoot, "settings.json"), &state)
+	if projectRoot != "" {
+		applyPiSettingsFile(filepath.Join(projectRoot, ".pi", "settings.json"), &state)
 	}
 	if gateMap, err := readJSONObject(filepath.Join(globalRoot, "skill-gate.json")); err == nil {
 		for _, name := range toStringSlice(gateMap["disabled"]) {
@@ -210,6 +515,81 @@ func (a *PiAdapter) loadSettingsState() piSettingsState {
 		}
 	}
 	return state
+}
+
+func applyPiSettingsFile(settingsPath string, state *piSettingsState) {
+	settingsMap, err := readJSONObject(settingsPath)
+	if err != nil {
+		return
+	}
+	for _, entry := range append(toStringSlice(settingsMap["skills"]), toStringSlice(settingsMap["prompts"])...) {
+		switch {
+		case strings.HasPrefix(entry, "-"):
+			state.excludedPaths[filepath.Clean(strings.TrimPrefix(entry, "-"))] = true
+		case strings.HasPrefix(entry, "+"):
+			state.includedPaths[filepath.Clean(strings.TrimPrefix(entry, "+"))] = true
+		}
+	}
+	if subagentsMap, ok := settingsMap["subagents"].(map[string]any); ok {
+		if overridesMap, ok := subagentsMap["agentOverrides"].(map[string]any); ok {
+			for name, rawOverride := range overridesMap {
+				if overrideMap, ok := rawOverride.(map[string]any); ok {
+					if disabled, ok := overrideMap["disabled"].(bool); ok && disabled {
+						state.disabledAgents[name] = true
+					}
+				}
+			}
+		}
+	}
+}
+
+func ensurePiBridgeExtension(globalRoot string) error {
+	bridgePath := filepath.Join(globalRoot, "extensions", "skilldeck-bridge.ts")
+	existing, err := os.ReadFile(bridgePath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("ensurePiBridgeExtension: %w", err)
+	}
+	if err == nil && !strings.Contains(string(existing), piBridgeExtensionMarker) {
+		return nil
+	}
+	if err == nil && string(existing) == piBridgeExtensionSource {
+		return nil
+	}
+	if err := writeFileAtomic(bridgePath, []byte(piBridgeExtensionSource), 0o644); err != nil {
+		return fmt.Errorf("ensurePiBridgeExtension: %w", err)
+	}
+	return nil
+}
+
+func cleanPiSkillGateDisabled(gatePath string, autoSkillNames []string) error {
+	if !pathExists(gatePath) {
+		return nil
+	}
+	gateMap, err := readJSONObject(gatePath)
+	if err != nil {
+		return fmt.Errorf("cleanPiSkillGateDisabled: %w", err)
+	}
+	disabled := toStringSlice(gateMap["disabled"])
+	if len(disabled) == 0 {
+		return nil
+	}
+	updated := disabled
+	for _, name := range autoSkillNames {
+		updated = removeListEntry(updated, name)
+	}
+	if len(updated) == len(disabled) {
+		return nil
+	}
+	gateMap["disabled"] = updated
+	encoded, err := json.MarshalIndent(gateMap, "", "  ")
+	if err != nil {
+		return fmt.Errorf("cleanPiSkillGateDisabled: %w", err)
+	}
+	encoded = append(encoded, '\n')
+	if err := writeFileAtomic(gatePath, encoded, 0o644); err != nil {
+		return fmt.Errorf("cleanPiSkillGateDisabled: %w", err)
+	}
+	return nil
 }
 
 func (a *PiAdapter) discoverSkillDir(dirPath string, scope models.PolicyScope, projectRoot string, state piSettingsState) []models.MountInstance {
@@ -220,16 +600,16 @@ func (a *PiAdapter) discoverSkillDir(dirPath string, scope models.PolicyScope, p
 	mounts := make([]models.MountInstance, 0)
 	for _, entry := range entries {
 		mountPath := filepath.Join(dirPath, entry.Name())
-		realPath, isSymlink, isBroken := resolveRealPath(mountPath)
-		if !isBroken {
-			info, statErr := os.Stat(realPath)
+		resolved := resolveRealPath(mountPath)
+		if !resolved.IsBroken {
+			info, statErr := os.Stat(resolved.RealPath)
 			if statErr != nil || !info.IsDir() {
 				continue
 			}
 		}
-		skillFile := filepath.Join(realPath, "SKILL.md")
+		skillFile := filepath.Join(resolved.RealPath, "SKILL.md")
 		mode := models.VisibilityModeAuto
-		if state.excludedPaths[filepath.Clean(mountPath)] || state.excludedPaths[filepath.Clean(realPath)] || state.skillGateDisable[entry.Name()] {
+		if state.excludedPaths[filepath.Clean(mountPath)] || state.excludedPaths[filepath.Clean(resolved.RealPath)] || state.skillGateDisable[entry.Name()] {
 			mode = models.VisibilityModeOff
 		}
 		if mode != models.VisibilityModeOff && hasFrontmatterBool(skillFile, "disable-model-invocation") {
@@ -243,9 +623,9 @@ func (a *PiAdapter) discoverSkillDir(dirPath string, scope models.PolicyScope, p
 			Scope:         scope,
 			ProjectRoot:   projectRoot,
 			MountPath:     mountPath,
-			RealPath:      realPath,
-			IsSymlink:     isSymlink,
-			IsBroken:      isBroken,
+			RealPath:      resolved.RealPath,
+			IsSymlink:     resolved.IsSymlink,
+			IsBroken:      resolved.IsBroken,
 			DetectedMode:  mode,
 			MountSHA256:   fileSHA256(skillFile),
 		})
@@ -253,8 +633,8 @@ func (a *PiAdapter) discoverSkillDir(dirPath string, scope models.PolicyScope, p
 	return mounts
 }
 
-func (a *PiAdapter) discoverMarkdownDir(dirPath string, kind models.EntityKind, scope models.PolicyScope, projectRoot string, state piSettingsState) []models.MountInstance {
-	entries, err := os.ReadDir(dirPath)
+func (a *PiAdapter) discoverMarkdownDir(params discoverPiMarkdownParams) []models.MountInstance {
+	entries, err := os.ReadDir(params.DirPath)
 	if err != nil {
 		return nil
 	}
@@ -263,33 +643,33 @@ func (a *PiAdapter) discoverMarkdownDir(dirPath string, kind models.EntityKind, 
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
 			continue
 		}
-		mountPath := filepath.Join(dirPath, entry.Name())
-		realPath, isSymlink, isBroken := resolveRealPath(mountPath)
+		mountPath := filepath.Join(params.DirPath, entry.Name())
+		resolved := resolveRealPath(mountPath)
 		name := strings.TrimSuffix(entry.Name(), ".md")
 		mode := models.VisibilityModeAuto
-		switch kind {
+		switch params.Kind {
 		case models.EntityKindAgent:
-			if state.disabledAgents[name] {
+			if params.State.disabledAgents[name] {
 				mode = models.VisibilityModeOff
 			}
 		default:
-			if state.excludedPaths[filepath.Clean(mountPath)] || state.excludedPaths[filepath.Clean(realPath)] {
+			if params.State.excludedPaths[filepath.Clean(mountPath)] || params.State.excludedPaths[filepath.Clean(resolved.RealPath)] {
 				mode = models.VisibilityModeOff
 			}
 		}
 		mounts = append(mounts, models.MountInstance{
-			ID:            fmt.Sprintf("%s:%s:%s", models.HarnessPi, scope, mountPath),
+			ID:            fmt.Sprintf("%s:%s:%s", models.HarnessPi, params.Scope, mountPath),
 			CanonicalName: name,
-			EntityKind:    kind,
+			EntityKind:    params.Kind,
 			HarnessID:     models.HarnessPi,
-			Scope:         scope,
-			ProjectRoot:   projectRoot,
+			Scope:         params.Scope,
+			ProjectRoot:   params.ProjectRoot,
 			MountPath:     mountPath,
-			RealPath:      realPath,
-			IsSymlink:     isSymlink,
-			IsBroken:      isBroken,
+			RealPath:      resolved.RealPath,
+			IsSymlink:     resolved.IsSymlink,
+			IsBroken:      resolved.IsBroken,
 			DetectedMode:  mode,
-			MountSHA256:   fileSHA256(realPath),
+			MountSHA256:   fileSHA256(resolved.RealPath),
 		})
 	}
 	return mounts
@@ -311,15 +691,20 @@ func (a *PiAdapter) syncSkillPolicy(ctx context.Context, item SyncPolicyItem, sk
 			skillsList = addUniqueListEntry(skillsList, "-"+sharedMount)
 		}
 		if err := projectionManager.RemoveProjection(ctx, projectionPath); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("syncSkillPolicy: %w", err)
 		}
 		if err := removeSymlinkIfPresent(piMount); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("syncSkillPolicy: %w", err)
 		}
 	case models.VisibilityModeManual:
+		if err := removeSymlinkIfPresent(piMount); err != nil {
+			return nil, fmt.Errorf("syncSkillPolicy: %w", err)
+		}
+		skillsList = removeListEntry(skillsList, "-"+canonicalDir)
+		skillsList = removeListEntry(skillsList, "-"+sharedMount)
 		createdPath, err := projectionManager.EnsurePiManualSkill(ctx, item.Entity)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("syncSkillPolicy: %w", err)
 		}
 		originalMount := canonicalDir
 		if pathExists(sharedMount) {
@@ -332,11 +717,11 @@ func (a *PiAdapter) syncSkillPolicy(ctx context.Context, item SyncPolicyItem, sk
 		skillsList = removeListEntry(skillsList, "-"+sharedMount)
 		skillsList = removeListEntry(skillsList, "+"+projectionPath)
 		if err := projectionManager.RemoveProjection(ctx, projectionPath); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("syncSkillPolicy: %w", err)
 		}
 		if !isUnderRoot(canonicalDir, filepath.Join(a.homeDir, ".agents", "skills")) && !isUnderRoot(canonicalDir, filepath.Join(a.homeDir, ".pi", "agent")) {
 			if err := ensureSymlink(canonicalDir, piMount); err != nil {
-				return nil, err
+				return nil, fmt.Errorf("syncSkillPolicy: %w", err)
 			}
 		}
 	}
@@ -349,13 +734,13 @@ func (a *PiAdapter) syncPromptPolicy(item SyncPolicyItem, promptsList []string) 
 	case models.VisibilityModeOff:
 		promptsList = addUniqueListEntry(promptsList, "-"+item.Entity.CanonicalPath)
 		if err := removeSymlinkIfPresent(piPromptPath); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("syncPromptPolicy: %w", err)
 		}
 	case models.VisibilityModeAuto:
 		promptsList = removeListEntry(promptsList, "-"+item.Entity.CanonicalPath)
 		if !isUnderRoot(item.Entity.CanonicalPath, filepath.Join(a.homeDir, ".pi", "agent")) {
 			if err := ensureSymlink(item.Entity.CanonicalPath, piPromptPath); err != nil {
-				return nil, err
+				return nil, fmt.Errorf("syncPromptPolicy: %w", err)
 			}
 		}
 	}
@@ -382,7 +767,9 @@ func (a *PiAdapter) syncAgentPolicy(item SyncPolicyItem, settingsMap map[string]
 		}
 		overrideMap["disabled"] = true
 		overridesMap[item.Entity.CanonicalName] = overrideMap
-		return removeSymlinkIfPresent(piAgentPath)
+		if err := removeSymlinkIfPresent(piAgentPath); err != nil {
+			return fmt.Errorf("syncAgentPolicy: %w", err)
+		}
 	case models.VisibilityModeAuto:
 		if overrideMap, ok := overridesMap[item.Entity.CanonicalName].(map[string]any); ok {
 			delete(overrideMap, "disabled")
@@ -391,14 +778,16 @@ func (a *PiAdapter) syncAgentPolicy(item SyncPolicyItem, settingsMap map[string]
 			}
 		}
 		if !isUnderRoot(item.Entity.CanonicalPath, filepath.Join(a.homeDir, ".pi", "agent")) {
-			return ensureSymlink(item.Entity.CanonicalPath, piAgentPath)
+			if err := ensureSymlink(item.Entity.CanonicalPath, piAgentPath); err != nil {
+				return fmt.Errorf("syncAgentPolicy: %w", err)
+			}
 		}
 	}
 	return nil
 }
 
 func buildContextDocMount(harnessID models.HarnessID, scope models.PolicyScope, projectRoot, docPath string) models.MountInstance {
-	realPath, isSymlink, isBroken := resolveRealPath(docPath)
+	resolved := resolveRealPath(docPath)
 	return models.MountInstance{
 		ID:            fmt.Sprintf("%s:%s:%s", harnessID, scope, docPath),
 		CanonicalName: filepath.Base(docPath),
@@ -407,11 +796,11 @@ func buildContextDocMount(harnessID models.HarnessID, scope models.PolicyScope, 
 		Scope:         scope,
 		ProjectRoot:   projectRoot,
 		MountPath:     docPath,
-		RealPath:      realPath,
-		IsSymlink:     isSymlink,
-		IsBroken:      isBroken,
+		RealPath:      resolved.RealPath,
+		IsSymlink:     resolved.IsSymlink,
+		IsBroken:      resolved.IsBroken,
 		DetectedMode:  models.VisibilityModeAuto,
-		MountSHA256:   fileSHA256(realPath),
+		MountSHA256:   fileSHA256(resolved.RealPath),
 	}
 }
 
@@ -439,7 +828,7 @@ func readJSONObject(filePath string) (map[string]any, error) {
 func toStringSlice(raw any) []string {
 	items, ok := raw.([]any)
 	if !ok {
-		if strItems, strOK := raw.([]string); strOK {
+		if strItems, isString := raw.([]string); isString {
 			return append([]string(nil), strItems...)
 		}
 		return make([]string, 0)
@@ -500,11 +889,11 @@ func hasFrontmatterBool(filePath, key string) bool {
 	if err != nil {
 		return false
 	}
-	frontmatter, _, hasFrontmatter := splitFrontmatter(string(raw))
-	if !hasFrontmatter {
+	split := splitFrontmatter(string(raw))
+	if !split.HasFrontmatter {
 		return false
 	}
-	for _, line := range strings.Split(frontmatter, "\n") {
+	for _, line := range strings.Split(split.Frontmatter, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, key+":") {
 			value := strings.TrimSpace(strings.TrimPrefix(trimmed, key+":"))

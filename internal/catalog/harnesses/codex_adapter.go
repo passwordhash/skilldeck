@@ -2,6 +2,7 @@ package harnesses
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -24,6 +25,28 @@ const (
 type CodexAdapter struct {
 	homeDir   string
 	converter EntityConverter
+}
+
+type buildCodexSkillMountParams struct {
+	MountPath   string
+	Name        string
+	Scope       models.PolicyScope
+	ProjectRoot string
+	Disabled    map[string]bool
+	IsBuiltin   bool
+	IsPlugin    bool
+}
+
+type discoverCodexFlatFilesParams struct {
+	DirPath     string
+	Suffix      string
+	Kind        models.EntityKind
+	Scope       models.PolicyScope
+	ProjectRoot string
+}
+
+type codexDisabledAgentMeta struct {
+	OriginalPath string `json:"originalPath"`
 }
 
 func NewCodexAdapter(homeDir string, converter EntityConverter) *CodexAdapter {
@@ -66,8 +89,18 @@ func (a *CodexAdapter) DiscoverGlobal(ctx context.Context) ([]models.MountInstan
 	mounts = append(mounts, a.discoverCodexSkillsDir(filepath.Join(globalRoot, "skills"), models.PolicyScopeGlobal, "", disabledSkills)...)
 	mounts = append(mounts, a.discoverCodexSkillsDir(filepath.Join(a.homeDir, ".agents", "skills"), models.PolicyScopeGlobal, "", disabledSkills)...)
 	mounts = append(mounts, a.discoverPluginSkills(filepath.Join(globalRoot, "plugins", "cache"), disabledSkills)...)
-	mounts = append(mounts, a.discoverFlatFiles(filepath.Join(globalRoot, "prompts"), ".md", models.EntityKindPrompt, models.PolicyScopeGlobal, "")...)
-	mounts = append(mounts, a.discoverFlatFiles(filepath.Join(globalRoot, "agents"), ".toml", models.EntityKindAgent, models.PolicyScopeGlobal, "")...)
+	mounts = append(mounts, a.discoverFlatFiles(discoverCodexFlatFilesParams{
+		DirPath: filepath.Join(globalRoot, "prompts"),
+		Suffix:  ".md",
+		Kind:    models.EntityKindPrompt,
+		Scope:   models.PolicyScopeGlobal,
+	})...)
+	mounts = append(mounts, a.discoverFlatFiles(discoverCodexFlatFilesParams{
+		DirPath: filepath.Join(globalRoot, "agents"),
+		Suffix:  ".toml",
+		Kind:    models.EntityKindAgent,
+		Scope:   models.PolicyScopeGlobal,
+	})...)
 	agentsDoc := filepath.Join(globalRoot, "AGENTS.md")
 	if pathExists(agentsDoc) {
 		mounts = append(mounts, buildContextDocMount(models.HarnessCodex, models.PolicyScopeGlobal, "", agentsDoc))
@@ -83,8 +116,20 @@ func (a *CodexAdapter) DiscoverProject(ctx context.Context, projectRoot string) 
 	mounts := make([]models.MountInstance, 0)
 	mounts = append(mounts, a.discoverCodexSkillsDir(filepath.Join(projectRoot, ".agents", "skills"), models.PolicyScopeProject, projectRoot, disabledSkills)...)
 	mounts = append(mounts, a.discoverCodexSkillsDir(filepath.Join(projectRoot, ".codex", "skills"), models.PolicyScopeProject, projectRoot, disabledSkills)...)
-	mounts = append(mounts, a.discoverFlatFiles(filepath.Join(projectRoot, ".agents", "commands"), ".md", models.EntityKindPrompt, models.PolicyScopeProject, projectRoot)...)
-	mounts = append(mounts, a.discoverFlatFiles(filepath.Join(projectRoot, ".codex", "agents"), ".toml", models.EntityKindAgent, models.PolicyScopeProject, projectRoot)...)
+	mounts = append(mounts, a.discoverFlatFiles(discoverCodexFlatFilesParams{
+		DirPath:     filepath.Join(projectRoot, ".agents", "commands"),
+		Suffix:      ".md",
+		Kind:        models.EntityKindPrompt,
+		Scope:       models.PolicyScopeProject,
+		ProjectRoot: projectRoot,
+	})...)
+	mounts = append(mounts, a.discoverFlatFiles(discoverCodexFlatFilesParams{
+		DirPath:     filepath.Join(projectRoot, ".codex", "agents"),
+		Suffix:      ".toml",
+		Kind:        models.EntityKindAgent,
+		Scope:       models.PolicyScopeProject,
+		ProjectRoot: projectRoot,
+	})...)
 	return mounts, nil
 }
 
@@ -93,16 +138,16 @@ func (a *CodexAdapter) SyncPolicies(ctx context.Context, params SyncPoliciesPara
 		return fmt.Errorf("SyncPolicies: %w", err)
 	}
 	configPath := filepath.Join(a.homeDir, ".codex", "config.toml")
-	disabledSet := a.loadDisabledSkillPaths()
+	managedDisabledSet := a.loadManagedDisabledSkillPaths()
 	projectionManager := NewProjectionManager(params.ProjectionRoot)
 	for _, item := range params.Items {
 		switch item.Entity.Kind {
 		case models.EntityKindSkill:
-			if err := a.syncSkillPolicy(ctx, item, disabledSet, projectionManager); err != nil {
+			if err := a.syncSkillPolicy(ctx, item, managedDisabledSet, projectionManager); err != nil {
 				return fmt.Errorf("SyncPolicies: %w", err)
 			}
 		case models.EntityKindAgent:
-			if err := a.syncAgentPolicy(item); err != nil {
+			if err := a.syncAgentPolicy(ctx, item, projectionManager); err != nil {
 				return fmt.Errorf("SyncPolicies: %w", err)
 			}
 		case models.EntityKindPrompt:
@@ -111,7 +156,7 @@ func (a *CodexAdapter) SyncPolicies(ctx context.Context, params SyncPoliciesPara
 			}
 		}
 	}
-	if err := a.writeManagedConfigBlock(configPath, disabledSet); err != nil {
+	if err := a.writeManagedConfigBlock(configPath, managedDisabledSet); err != nil {
 		return fmt.Errorf("SyncPolicies: %w", err)
 	}
 	return nil
@@ -175,14 +220,31 @@ type codexOpenAIYAML struct {
 }
 
 func (a *CodexAdapter) loadDisabledSkillPaths() map[string]bool {
-	disabled := make(map[string]bool)
 	configPath := filepath.Join(a.homeDir, ".codex", "config.toml")
 	raw, err := os.ReadFile(configPath)
 	if err != nil {
-		return disabled
+		return make(map[string]bool)
 	}
+	return decodeDisabledSkillPaths(string(raw))
+}
+
+func (a *CodexAdapter) loadManagedDisabledSkillPaths() map[string]bool {
+	configPath := filepath.Join(a.homeDir, ".codex", "config.toml")
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return make(map[string]bool)
+	}
+	block := extractManagedBlock(string(raw))
+	if block == "" {
+		return make(map[string]bool)
+	}
+	return decodeDisabledSkillPaths(block)
+}
+
+func decodeDisabledSkillPaths(content string) map[string]bool {
+	disabled := make(map[string]bool)
 	var parsed codexConfigTOML
-	if _, err := toml.Decode(string(raw), &parsed); err != nil {
+	if _, err := toml.Decode(content, &parsed); err != nil {
 		return disabled
 	}
 	for _, entry := range parsed.Skills.Config {
@@ -202,10 +264,17 @@ func (a *CodexAdapter) discoverCodexSkillsDir(dirPath string, scope models.Polic
 	for _, entry := range entries {
 		if entry.Name() == ".system" {
 			systemDir := filepath.Join(dirPath, ".system")
-			systemEntries, sysErr := os.ReadDir(systemDir)
-			if sysErr == nil {
-				for _, sysEntry := range systemEntries {
-					mount := a.buildCodexSkillMount(filepath.Join(systemDir, sysEntry.Name()), sysEntry.Name(), scope, projectRoot, disabled, true, false)
+			systemEntries, systemErr := os.ReadDir(systemDir)
+			if systemErr == nil {
+				for _, systemEntry := range systemEntries {
+					mount := a.buildCodexSkillMount(buildCodexSkillMountParams{
+						MountPath:   filepath.Join(systemDir, systemEntry.Name()),
+						Name:        systemEntry.Name(),
+						Scope:       scope,
+						ProjectRoot: projectRoot,
+						Disabled:    disabled,
+						IsBuiltin:   true,
+					})
 					if mount.MountPath != "" {
 						mounts = append(mounts, mount)
 					}
@@ -213,7 +282,13 @@ func (a *CodexAdapter) discoverCodexSkillsDir(dirPath string, scope models.Polic
 			}
 			continue
 		}
-		mount := a.buildCodexSkillMount(filepath.Join(dirPath, entry.Name()), entry.Name(), scope, projectRoot, disabled, false, false)
+		mount := a.buildCodexSkillMount(buildCodexSkillMountParams{
+			MountPath:   filepath.Join(dirPath, entry.Name()),
+			Name:        entry.Name(),
+			Scope:       scope,
+			ProjectRoot: projectRoot,
+			Disabled:    disabled,
+		})
 		if mount.MountPath != "" {
 			mounts = append(mounts, mount)
 		}
@@ -231,7 +306,13 @@ func (a *CodexAdapter) discoverPluginSkills(cacheDir string, disabled map[string
 			return nil
 		}
 		skillDir := filepath.Dir(path)
-		mount := a.buildCodexSkillMount(skillDir, filepath.Base(skillDir), models.PolicyScopeGlobal, "", disabled, false, true)
+		mount := a.buildCodexSkillMount(buildCodexSkillMountParams{
+			MountPath: skillDir,
+			Name:      filepath.Base(skillDir),
+			Scope:     models.PolicyScopeGlobal,
+			Disabled:  disabled,
+			IsPlugin:  true,
+		})
 		if mount.MountPath != "" {
 			mounts = append(mounts, mount)
 		}
@@ -240,36 +321,36 @@ func (a *CodexAdapter) discoverPluginSkills(cacheDir string, disabled map[string
 	return mounts
 }
 
-func (a *CodexAdapter) buildCodexSkillMount(mountPath, name string, scope models.PolicyScope, projectRoot string, disabled map[string]bool, isBuiltin, isPlugin bool) models.MountInstance {
-	realPath, isSymlink, isBroken := resolveRealPath(mountPath)
-	if !isBroken {
-		info, err := os.Stat(realPath)
+func (a *CodexAdapter) buildCodexSkillMount(params buildCodexSkillMountParams) models.MountInstance {
+	resolved := resolveRealPath(params.MountPath)
+	if !resolved.IsBroken {
+		info, err := os.Stat(resolved.RealPath)
 		if err != nil || !info.IsDir() {
 			return models.MountInstance{}
 		}
 	}
-	skillFile := filepath.Join(mountPath, "SKILL.md")
-	realSkillFile := filepath.Join(realPath, "SKILL.md")
+	skillFile := filepath.Join(params.MountPath, "SKILL.md")
+	realSkillFile := filepath.Join(resolved.RealPath, "SKILL.md")
 	mode := models.VisibilityModeAuto
-	if disabled[filepath.Clean(skillFile)] || disabled[filepath.Clean(realSkillFile)] {
+	if params.Disabled[filepath.Clean(skillFile)] || params.Disabled[filepath.Clean(realSkillFile)] {
 		mode = models.VisibilityModeOff
 	}
-	if mode != models.VisibilityModeOff && isCodexManualSkill(realPath) {
+	if mode != models.VisibilityModeOff && isCodexManualSkill(resolved.RealPath) {
 		mode = models.VisibilityModeManual
 	}
 	return models.MountInstance{
-		ID:            fmt.Sprintf("%s:%s:%s", models.HarnessCodex, scope, mountPath),
-		CanonicalName: name,
+		ID:            fmt.Sprintf("%s:%s:%s", models.HarnessCodex, params.Scope, params.MountPath),
+		CanonicalName: params.Name,
 		EntityKind:    models.EntityKindSkill,
 		HarnessID:     models.HarnessCodex,
-		Scope:         scope,
-		ProjectRoot:   projectRoot,
-		MountPath:     mountPath,
-		RealPath:      realPath,
-		IsSymlink:     isSymlink,
-		IsBroken:      isBroken,
-		IsBuiltin:     isBuiltin,
-		IsPlugin:      isPlugin,
+		Scope:         params.Scope,
+		ProjectRoot:   params.ProjectRoot,
+		MountPath:     params.MountPath,
+		RealPath:      resolved.RealPath,
+		IsSymlink:     resolved.IsSymlink,
+		IsBroken:      resolved.IsBroken,
+		IsBuiltin:     params.IsBuiltin,
+		IsPlugin:      params.IsPlugin,
 		DetectedMode:  mode,
 		MountSHA256:   fileSHA256(realSkillFile),
 	}
@@ -288,31 +369,31 @@ func isCodexManualSkill(skillDir string) bool {
 	return parsed.Policy.AllowImplicitInvocation != nil && !*parsed.Policy.AllowImplicitInvocation
 }
 
-func (a *CodexAdapter) discoverFlatFiles(dirPath, suffix string, kind models.EntityKind, scope models.PolicyScope, projectRoot string) []models.MountInstance {
-	entries, err := os.ReadDir(dirPath)
+func (a *CodexAdapter) discoverFlatFiles(params discoverCodexFlatFilesParams) []models.MountInstance {
+	entries, err := os.ReadDir(params.DirPath)
 	if err != nil {
 		return nil
 	}
 	mounts := make([]models.MountInstance, 0)
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), suffix) {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), params.Suffix) {
 			continue
 		}
-		mountPath := filepath.Join(dirPath, entry.Name())
-		realPath, isSymlink, isBroken := resolveRealPath(mountPath)
+		mountPath := filepath.Join(params.DirPath, entry.Name())
+		resolved := resolveRealPath(mountPath)
 		mounts = append(mounts, models.MountInstance{
-			ID:            fmt.Sprintf("%s:%s:%s", models.HarnessCodex, scope, mountPath),
-			CanonicalName: strings.TrimSuffix(entry.Name(), suffix),
-			EntityKind:    kind,
+			ID:            fmt.Sprintf("%s:%s:%s", models.HarnessCodex, params.Scope, mountPath),
+			CanonicalName: strings.TrimSuffix(entry.Name(), params.Suffix),
+			EntityKind:    params.Kind,
 			HarnessID:     models.HarnessCodex,
-			Scope:         scope,
-			ProjectRoot:   projectRoot,
+			Scope:         params.Scope,
+			ProjectRoot:   params.ProjectRoot,
 			MountPath:     mountPath,
-			RealPath:      realPath,
-			IsSymlink:     isSymlink,
-			IsBroken:      isBroken,
+			RealPath:      resolved.RealPath,
+			IsSymlink:     resolved.IsSymlink,
+			IsBroken:      resolved.IsBroken,
 			DetectedMode:  models.VisibilityModeAuto,
-			MountSHA256:   fileSHA256(realPath),
+			MountSHA256:   fileSHA256(resolved.RealPath),
 		})
 	}
 	return mounts
@@ -334,19 +415,23 @@ func (a *CodexAdapter) syncSkillPolicy(ctx context.Context, item SyncPolicyItem,
 			disabledSet[filepath.Clean(sharedSkillFile)] = true
 		}
 		if item.ProjectRoot != "" {
-			projectSkillFile := filepath.Join(item.ProjectRoot, ".agents", "skills", item.Entity.CanonicalName, "SKILL.md")
-			if pathExists(projectSkillFile) {
-				disabledSet[filepath.Clean(projectSkillFile)] = true
+			for _, projectSkillFile := range []string{
+				filepath.Join(item.ProjectRoot, ".agents", "skills", item.Entity.CanonicalName, "SKILL.md"),
+				filepath.Join(item.ProjectRoot, ".codex", "skills", item.Entity.CanonicalName, "SKILL.md"),
+			} {
+				if pathExists(projectSkillFile) {
+					disabledSet[filepath.Clean(projectSkillFile)] = true
+				}
 			}
 		}
 		if !pathExists(sharedSkillFile) {
 			disabledSet[filepath.Clean(canonicalSkillFile)] = true
 		}
 		if err := projectionManager.RemoveProjection(ctx, codexMount); err != nil {
-			return err
+			return fmt.Errorf("syncSkillPolicy: %w", err)
 		}
 		if err := projectionManager.RemoveProjection(ctx, projectedMount); err != nil {
-			return err
+			return fmt.Errorf("syncSkillPolicy: %w", err)
 		}
 	case models.VisibilityModeManual:
 		if pathExists(sharedSkillFile) {
@@ -354,54 +439,103 @@ func (a *CodexAdapter) syncSkillPolicy(ctx context.Context, item SyncPolicyItem,
 		}
 		createdPath, err := projectionManager.EnsureCodexManualSkill(ctx, codexProjectionDir, item.Entity)
 		if err != nil {
-			return err
+			return fmt.Errorf("syncSkillPolicy: %w", err)
 		}
 		if err := ensureSymlink(createdPath, codexMount); err != nil {
-			return err
+			return fmt.Errorf("syncSkillPolicy: %w", err)
 		}
 	case models.VisibilityModeAuto:
 		delete(disabledSet, filepath.Clean(sharedSkillFile))
 		delete(disabledSet, filepath.Clean(canonicalSkillFile))
 		if item.ProjectRoot != "" {
-			projectSkillFile := filepath.Join(item.ProjectRoot, ".agents", "skills", item.Entity.CanonicalName, "SKILL.md")
-			delete(disabledSet, filepath.Clean(projectSkillFile))
+			for _, projectSkillFile := range []string{
+				filepath.Join(item.ProjectRoot, ".agents", "skills", item.Entity.CanonicalName, "SKILL.md"),
+				filepath.Join(item.ProjectRoot, ".codex", "skills", item.Entity.CanonicalName, "SKILL.md"),
+			} {
+				delete(disabledSet, filepath.Clean(projectSkillFile))
+			}
 		}
 		if err := projectionManager.RemoveProjection(ctx, codexMount); err != nil {
-			return err
+			return fmt.Errorf("syncSkillPolicy: %w", err)
 		}
 		if err := projectionManager.RemoveProjection(ctx, projectedMount); err != nil {
-			return err
+			return fmt.Errorf("syncSkillPolicy: %w", err)
 		}
 		if !isUnderRoot(canonicalDir, filepath.Join(a.homeDir, ".agents", "skills")) && !isUnderRoot(canonicalDir, filepath.Join(a.homeDir, ".codex", "skills")) {
 			if err := ensureSymlink(canonicalDir, codexMount); err != nil {
-				return err
+				return fmt.Errorf("syncSkillPolicy: %w", err)
 			}
 		}
 	}
 	return nil
 }
 
-func (a *CodexAdapter) syncAgentPolicy(item SyncPolicyItem) error {
+func (a *CodexAdapter) syncAgentPolicy(ctx context.Context, item SyncPolicyItem, projectionManager *ProjectionManager) error {
 	targetTOML := filepath.Join(a.homeDir, ".codex", "agents", item.Entity.CanonicalName+".toml")
+	disabledAgentsDir := filepath.Join(projectionManager.projectionRoot, "codex", "disabled-agents")
+	disabledTOML := filepath.Join(disabledAgentsDir, item.Entity.CanonicalName+".toml")
+	disabledMetaPath := filepath.Join(disabledAgentsDir, item.Entity.CanonicalName+".origin.json")
+	managedMarkerPath := filepath.Join(projectionManager.projectionRoot, "codex", "managed-agents", item.Entity.CanonicalName+".json")
 	switch item.Mode {
 	case models.VisibilityModeOff:
-		if err := os.Remove(targetTOML); err != nil && !errors.Is(err, os.ErrNotExist) {
+		info, err := os.Lstat(targetTOML)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("syncAgentPolicy: %w", err)
+		}
+		isManagedConverted := pathExists(managedMarkerPath)
+		if info.Mode()&os.ModeSymlink != 0 || isManagedConverted {
+			if err := os.Remove(targetTOML); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("syncAgentPolicy: %w", err)
+			}
+			_ = os.Remove(managedMarkerPath)
+			return nil
+		}
+		if err := os.MkdirAll(disabledAgentsDir, 0o755); err != nil {
+			return fmt.Errorf("syncAgentPolicy: %w", err)
+		}
+		if err := os.Rename(targetTOML, disabledTOML); err != nil {
+			return fmt.Errorf("syncAgentPolicy: %w", err)
+		}
+		metaBytes, err := json.MarshalIndent(codexDisabledAgentMeta{OriginalPath: targetTOML}, "", "  ")
+		if err != nil {
+			return fmt.Errorf("syncAgentPolicy: %w", err)
+		}
+		metaBytes = append(metaBytes, '\n')
+		if err := writeFileAtomic(disabledMetaPath, metaBytes, 0o644); err != nil {
 			return fmt.Errorf("syncAgentPolicy: %w", err)
 		}
 	case models.VisibilityModeAuto:
+		if pathExists(disabledTOML) && !pathExists(targetTOML) {
+			if err := os.MkdirAll(filepath.Dir(targetTOML), 0o755); err != nil {
+				return fmt.Errorf("syncAgentPolicy: %w", err)
+			}
+			if err := os.Rename(disabledTOML, targetTOML); err != nil {
+				return fmt.Errorf("syncAgentPolicy: %w", err)
+			}
+			_ = os.Remove(disabledMetaPath)
+			return nil
+		}
 		if strings.HasSuffix(item.Entity.CanonicalPath, ".md") && a.converter != nil && a.converter.CanConvert(models.EntityKindAgent, models.HarnessCodex) {
-			converted, fileName, err := a.converter.Convert(item.Entity, models.HarnessCodex)
+			converted, fileName, err := a.converter.Convert(ctx, item.Entity, models.HarnessCodex)
 			if err != nil {
 				return fmt.Errorf("syncAgentPolicy: %w", err)
 			}
-			destPath := filepath.Join(a.homeDir, ".codex", "agents", fileName)
-			if err := writeFileAtomic(destPath, converted, 0o644); err != nil {
+			destinationPath := filepath.Join(a.homeDir, ".codex", "agents", fileName)
+			if err := writeFileAtomic(destinationPath, converted, 0o644); err != nil {
+				return fmt.Errorf("syncAgentPolicy: %w", err)
+			}
+			if err := writeFileAtomic(managedMarkerPath, []byte("{\"managed\":true}\n"), 0o644); err != nil {
 				return fmt.Errorf("syncAgentPolicy: %w", err)
 			}
 			return nil
 		}
 		if !isUnderRoot(item.Entity.CanonicalPath, filepath.Join(a.homeDir, ".codex", "agents")) {
-			return ensureSymlink(item.Entity.CanonicalPath, targetTOML)
+			if err := ensureSymlink(item.Entity.CanonicalPath, targetTOML); err != nil {
+				return fmt.Errorf("syncAgentPolicy: %w", err)
+			}
 		}
 	}
 	return nil
@@ -411,10 +545,14 @@ func (a *CodexAdapter) syncPromptPolicy(item SyncPolicyItem) error {
 	targetPrompt := filepath.Join(a.homeDir, ".codex", "prompts", item.Entity.CanonicalName+".md")
 	switch item.Mode {
 	case models.VisibilityModeOff:
-		return removeSymlinkIfPresent(targetPrompt)
+		if err := removeSymlinkIfPresent(targetPrompt); err != nil {
+			return fmt.Errorf("syncPromptPolicy: %w", err)
+		}
 	case models.VisibilityModeAuto:
 		if !isUnderRoot(item.Entity.CanonicalPath, filepath.Join(a.homeDir, ".codex", "prompts")) {
-			return ensureSymlink(item.Entity.CanonicalPath, targetPrompt)
+			if err := ensureSymlink(item.Entity.CanonicalPath, targetPrompt); err != nil {
+				return fmt.Errorf("syncPromptPolicy: %w", err)
+			}
 		}
 	}
 	return nil
@@ -456,21 +594,37 @@ func (a *CodexAdapter) writeManagedConfigBlock(configPath string, disabledSet ma
 		finalContent.WriteString("\n")
 		finalContent.WriteString(trimmedAfter)
 	}
-	return writeFileAtomic(configPath, []byte(finalContent.String()), 0o644)
+	if err := writeFileAtomic(configPath, []byte(finalContent.String()), 0o644); err != nil {
+		return fmt.Errorf("writeManagedConfigBlock: %w", err)
+	}
+	return nil
+}
+
+func extractManagedBlock(content string) string {
+	startIndex := strings.Index(content, codexManagedBegin)
+	if startIndex < 0 {
+		return ""
+	}
+	bodyStart := startIndex + len(codexManagedBegin)
+	endIndex := strings.Index(content[bodyStart:], codexManagedEnd)
+	if endIndex < 0 {
+		return ""
+	}
+	return content[bodyStart : bodyStart+endIndex]
 }
 
 func stripManagedBlock(content string) (string, string) {
-	startIdx := strings.Index(content, codexManagedBegin)
-	if startIdx < 0 {
+	startIndex := strings.Index(content, codexManagedBegin)
+	if startIndex < 0 {
 		return content, ""
 	}
-	endIdx := strings.Index(content[startIdx:], codexManagedEnd)
-	if endIdx < 0 {
-		return content[:startIdx], ""
+	endIndex := strings.Index(content[startIndex:], codexManagedEnd)
+	if endIndex < 0 {
+		return content[:startIndex], ""
 	}
-	afterEnd := startIdx + endIdx + len(codexManagedEnd)
+	afterEnd := startIndex + endIndex + len(codexManagedEnd)
 	if afterEnd < len(content) && content[afterEnd] == '\n' {
 		afterEnd++
 	}
-	return content[:startIdx], content[afterEnd:]
+	return content[:startIndex], content[afterEnd:]
 }

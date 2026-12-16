@@ -47,7 +47,7 @@ type HarnessAdapter interface {
 
 type EntityConverter interface {
 	CanConvert(kind models.EntityKind, target models.HarnessID) bool
-	Convert(entity models.Entity, target models.HarnessID) ([]byte, string, error)
+	Convert(ctx context.Context, entity models.Entity, target models.HarnessID) ([]byte, string, error)
 }
 
 type Registry struct {

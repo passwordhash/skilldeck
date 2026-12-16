@@ -28,7 +28,10 @@ type DirectoryAdapter struct {
 	homeDir string
 }
 
-func LoadDirectoryAdapters(configDir, homeDir string) ([]HarnessAdapter, error) {
+func LoadDirectoryAdapters(ctx context.Context, configDir, homeDir string) ([]HarnessAdapter, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("LoadDirectoryAdapters: %w", err)
+	}
 	entries, err := os.ReadDir(configDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -45,18 +48,18 @@ func LoadDirectoryAdapters(configDir, homeDir string) ([]HarnessAdapter, error) 
 		if readErr != nil {
 			return nil, fmt.Errorf("LoadDirectoryAdapters: %w", readErr)
 		}
-		var cfg DirectoryHarnessConfig
-		if unmarshalErr := yaml.Unmarshal(raw, &cfg); unmarshalErr != nil {
+		var config DirectoryHarnessConfig
+		if unmarshalErr := yaml.Unmarshal(raw, &config); unmarshalErr != nil {
 			return nil, fmt.Errorf("LoadDirectoryAdapters: %w", unmarshalErr)
 		}
-		if cfg.ID == "" {
+		if config.ID == "" {
 			continue
 		}
-		if cfg.DisplayName == "" {
-			cfg.DisplayName = cfg.ID
+		if config.DisplayName == "" {
+			config.DisplayName = config.ID
 		}
 		adapters = append(adapters, &DirectoryAdapter{
-			config:  cfg,
+			config:  config,
 			homeDir: homeDir,
 		})
 	}
@@ -105,9 +108,9 @@ func (a *DirectoryAdapter) DiscoverGlobal(ctx context.Context) ([]models.MountIn
 		if err == nil {
 			for _, entry := range entries {
 				mountPath := filepath.Join(skillsDir, entry.Name())
-				realPath, isSymlink, isBroken := resolveRealPath(mountPath)
+				resolved := resolveRealPath(mountPath)
 				mode := models.VisibilityModeAuto
-				if a.config.ManualFrontmatterFlag != "" && hasFrontmatterBool(filepath.Join(realPath, "SKILL.md"), a.config.ManualFrontmatterFlag) {
+				if a.config.ManualFrontmatterFlag != "" && hasFrontmatterBool(filepath.Join(resolved.RealPath, "SKILL.md"), a.config.ManualFrontmatterFlag) {
 					mode = models.VisibilityModeManual
 				}
 				mounts = append(mounts, models.MountInstance{
@@ -117,11 +120,11 @@ func (a *DirectoryAdapter) DiscoverGlobal(ctx context.Context) ([]models.MountIn
 					HarnessID:     models.HarnessID(a.config.ID),
 					Scope:         models.PolicyScopeGlobal,
 					MountPath:     mountPath,
-					RealPath:      realPath,
-					IsSymlink:     isSymlink,
-					IsBroken:      isBroken,
+					RealPath:      resolved.RealPath,
+					IsSymlink:     resolved.IsSymlink,
+					IsBroken:      resolved.IsBroken,
 					DetectedMode:  mode,
-					MountSHA256:   fileSHA256(filepath.Join(realPath, "SKILL.md")),
+					MountSHA256:   fileSHA256(filepath.Join(resolved.RealPath, "SKILL.md")),
 				})
 			}
 		}
@@ -240,7 +243,7 @@ func (a *DirectoryAdapter) discoverFlatMarkdown(dirPath string, kind models.Enti
 			continue
 		}
 		mountPath := filepath.Join(dirPath, entry.Name())
-		realPath, isSymlink, isBroken := resolveRealPath(mountPath)
+		resolved := resolveRealPath(mountPath)
 		mounts = append(mounts, models.MountInstance{
 			ID:            fmt.Sprintf("%s:global:%s", a.config.ID, mountPath),
 			CanonicalName: strings.TrimSuffix(entry.Name(), ".md"),
@@ -248,11 +251,11 @@ func (a *DirectoryAdapter) discoverFlatMarkdown(dirPath string, kind models.Enti
 			HarnessID:     models.HarnessID(a.config.ID),
 			Scope:         models.PolicyScopeGlobal,
 			MountPath:     mountPath,
-			RealPath:      realPath,
-			IsSymlink:     isSymlink,
-			IsBroken:      isBroken,
+			RealPath:      resolved.RealPath,
+			IsSymlink:     resolved.IsSymlink,
+			IsBroken:      resolved.IsBroken,
 			DetectedMode:  models.VisibilityModeAuto,
-			MountSHA256:   fileSHA256(realPath),
+			MountSHA256:   fileSHA256(resolved.RealPath),
 		})
 	}
 	return mounts
@@ -265,9 +268,13 @@ func (a *DirectoryAdapter) syncFlatMarkdown(dirPath string, item SyncPolicyItem)
 	targetPath := filepath.Join(dirPath, item.Entity.CanonicalName+".md")
 	switch item.Mode {
 	case models.VisibilityModeOff:
-		return removeSymlinkIfPresent(targetPath)
+		if err := removeSymlinkIfPresent(targetPath); err != nil {
+			return fmt.Errorf("syncFlatMarkdown: %w", err)
+		}
 	case models.VisibilityModeAuto:
-		return ensureSymlink(item.Entity.CanonicalPath, targetPath)
+		if err := ensureSymlink(item.Entity.CanonicalPath, targetPath); err != nil {
+			return fmt.Errorf("syncFlatMarkdown: %w", err)
+		}
 	}
 	return nil
 }
@@ -275,38 +282,41 @@ func (a *DirectoryAdapter) syncFlatMarkdown(dirPath string, item SyncPolicyItem)
 func (a *DirectoryAdapter) ensureManualSkill(targetDir string, entity models.Entity) error {
 	sourceSkillFile, sourceDir, err := resolveSkillSource(entity.CanonicalPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("ensureManualSkill: %w", err)
 	}
 	if err := removeSymlinkIfPresent(targetDir); err != nil {
-		return err
+		return fmt.Errorf("ensureManualSkill: %w", err)
 	}
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
-		return err
+		return fmt.Errorf("ensureManualSkill: %w", err)
 	}
 	if err := linkSiblingEntries(sourceDir, targetDir, false); err != nil {
-		return err
+		return fmt.Errorf("ensureManualSkill: %w", err)
 	}
 	raw, err := os.ReadFile(sourceSkillFile)
 	if err != nil {
-		return err
+		return fmt.Errorf("ensureManualSkill: %w", err)
 	}
 	patched, err := patchFrontmatterBool(raw, a.config.ManualFrontmatterFlag, true)
 	if err != nil {
-		return err
+		return fmt.Errorf("ensureManualSkill: %w", err)
 	}
 	if err := writeFileAtomic(filepath.Join(targetDir, "SKILL.md"), patched, 0o644); err != nil {
-		return err
+		return fmt.Errorf("ensureManualSkill: %w", err)
 	}
 	info, err := os.Stat(sourceSkillFile)
 	if err != nil {
-		return err
+		return fmt.Errorf("ensureManualSkill: %w", err)
 	}
-	return writeOriginFile(targetDir, ProjectionOrigin{
-		CanonicalPath:   entity.CanonicalPath,
-		SourceMtimeUnix: info.ModTime().Unix(),
-		Mode:            models.VisibilityModeManual,
-		HarnessID:       models.HarnessID(a.config.ID),
-	})
+	if err := writeOriginFile(targetDir, ProjectionOrigin{
+		CanonicalPath:      entity.CanonicalPath,
+		SourceModifiedUnix: info.ModTime().Unix(),
+		Mode:               models.VisibilityModeManual,
+		HarnessID:          models.HarnessID(a.config.ID),
+	}); err != nil {
+		return fmt.Errorf("ensureManualSkill: %w", err)
+	}
+	return nil
 }
 
 func expandHomePath(rawPath, homeDir string) string {
