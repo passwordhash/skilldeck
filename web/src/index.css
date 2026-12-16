@@ -1,0 +1,104 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+:root {
+  --surface: oklch(0.985 0.002 247);
+  --surface-elevated: oklch(1 0 0);
+  --surface-muted: oklch(0.955 0.004 247);
+  --surface-hover: oklch(0.935 0.006 247);
+  --foreground: oklch(0.18 0.012 255);
+  --foreground-muted: oklch(0.47 0.012 255);
+  --border: oklch(0.88 0.006 250);
+  --border-strong: oklch(0.76 0.01 250);
+  --accent: oklch(0.52 0.16 252);
+  --accent-soft: oklch(0.93 0.03 252);
+  --accent-foreground: oklch(0.99 0.002 250);
+  --status-auto: oklch(0.52 0.15 155);
+  --status-auto-soft: oklch(0.94 0.04 155);
+  --status-manual: oklch(0.54 0.14 252);
+  --status-manual-soft: oklch(0.93 0.04 252);
+  --status-off: oklch(0.52 0.01 255);
+  --status-off-soft: oklch(0.93 0.005 255);
+  --status-warning: oklch(0.62 0.16 70);
+  --status-warning-soft: oklch(0.95 0.05 75);
+  --status-danger: oklch(0.54 0.19 25);
+  --status-danger-soft: oklch(0.95 0.04 25);
+}
+
+.dark {
+  --surface: oklch(0.155 0.01 258);
+  --surface-elevated: oklch(0.195 0.012 258);
+  --surface-muted: oklch(0.235 0.012 258);
+  --surface-hover: oklch(0.275 0.014 258);
+  --foreground: oklch(0.935 0.006 250);
+  --foreground-muted: oklch(0.66 0.012 252);
+  --border: oklch(0.29 0.012 256);
+  --border-strong: oklch(0.39 0.014 256);
+  --accent: oklch(0.68 0.15 248);
+  --accent-soft: oklch(0.26 0.05 250);
+  --accent-foreground: oklch(0.14 0.01 255);
+  --status-auto: oklch(0.72 0.15 155);
+  --status-auto-soft: oklch(0.24 0.05 155);
+  --status-manual: oklch(0.72 0.14 248);
+  --status-manual-soft: oklch(0.24 0.05 248);
+  --status-off: oklch(0.62 0.01 255);
+  --status-off-soft: oklch(0.24 0.008 255);
+  --status-warning: oklch(0.78 0.15 75);
+  --status-warning-soft: oklch(0.27 0.05 72);
+  --status-danger: oklch(0.68 0.18 25);
+  --status-danger-soft: oklch(0.26 0.06 25);
+}
+
+@theme inline {
+  --color-surface: var(--surface);
+  --color-surface-elevated: var(--surface-elevated);
+  --color-surface-muted: var(--surface-muted);
+  --color-surface-hover: var(--surface-hover);
+  --color-foreground: var(--foreground);
+  --color-foreground-muted: var(--foreground-muted);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-status-auto: var(--status-auto);
+  --color-status-auto-soft: var(--status-auto-soft);
+  --color-status-manual: var(--status-manual);
+  --color-status-manual-soft: var(--status-manual-soft);
+  --color-status-off: var(--status-off);
+  --color-status-off-soft: var(--status-off-soft);
+  --color-status-warning: var(--status-warning);
+  --color-status-warning-soft: var(--status-warning-soft);
+  --color-status-danger: var(--status-danger);
+  --color-status-danger-soft: var(--status-danger-soft);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background-color: var(--surface);
+  color: var(--foreground);
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.react-flow__background {
+  background-color: var(--surface);
+}
+
+.react-flow__controls {
+  border: 1px solid var(--border);
+  background-color: var(--surface-elevated);
+  box-shadow: none;
+}
+
+.react-flow__controls-button {
+  background-color: var(--surface-elevated);
+  border-bottom: 1px solid var(--border);
+  fill: var(--foreground);
+}
+
+.react-flow__controls-button:hover {
+  background-color: var(--surface-hover);
+}
