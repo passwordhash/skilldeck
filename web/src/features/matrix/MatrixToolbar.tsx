@@ -1,31 +1,36 @@
 import type { JSX } from "react";
 import { Search } from "lucide-react";
-import type { HarnessDescriptor, SourceRoot, VisibilityMode } from "../../api/types";
+import type {
+  Entity,
+  HarnessDescriptor,
+  SourceRoot,
+  VisibilityMode,
+} from "@/api/types";
 import {
   ALL_FILTER_VALUE,
   MATRIX_KIND_FILTERS,
-  VISIBILITY_MODES,
-} from "../../config/workbench.config";
-import type { MatrixKindFilter } from "../../config/workbench.config";
-import { SegmentedControl } from "../../shared/components/SegmentedControl";
-import type { SegmentedOption } from "../../shared/components/SegmentedControl";
+} from "@/config/workbench.config";
+import type { MatrixKindFilter } from "@/config/workbench.config";
+import { MatrixBulkBar } from "@/features/matrix/MatrixBulkBar";
+import { SegmentedControl } from "@/shared/components/SegmentedControl";
+import type { SegmentedOption } from "@/shared/components/SegmentedControl";
 
 interface MatrixToolbarProps {
   search: string;
-  onSearchChange: (val: string) => void;
+  onSearchChange: (value: string) => void;
   kindFilter: MatrixKindFilter;
-  onKindFilterChange: (val: MatrixKindFilter) => void;
+  onKindFilterChange: (value: MatrixKindFilter) => void;
   sourceId: string;
-  onSourceChange: (val: string) => void;
+  onSourceChange: (value: string) => void;
   sources: SourceRoot[];
   domainTag: string;
-  onDomainTagChange: (val: string) => void;
+  onDomainTagChange: (value: string) => void;
   domainTags: string[];
   onlyUnusedAuto: boolean;
   onToggleUnusedAuto: () => void;
-  selectedCount: number;
+  selectedEntities: Entity[];
   bulkHarnessId: string;
-  onBulkHarnessChange: (val: string) => void;
+  onBulkHarnessChange: (value: string) => void;
   harnesses: HarnessDescriptor[];
   onBulkApply: (mode: VisibilityMode) => void;
   isBulkUpdating: boolean;
@@ -51,7 +56,7 @@ export function MatrixToolbar({
   domainTags,
   onlyUnusedAuto,
   onToggleUnusedAuto,
-  selectedCount,
+  selectedEntities,
   bulkHarnessId,
   onBulkHarnessChange,
   harnesses,
@@ -67,7 +72,7 @@ export function MatrixToolbar({
             type="search"
             aria-label="Search entities"
             value={search}
-            onChange={(e) => onSearchChange(e.target.value)}
+            onChange={(event) => onSearchChange(event.target.value)}
             placeholder="Search skills, prompts, agents..."
             className="min-h-9 w-full rounded-md border border-border bg-surface pe-2.5 ps-8 text-xs text-foreground"
           />
@@ -83,13 +88,13 @@ export function MatrixToolbar({
         <select
           aria-label="Filter by source"
           value={sourceId}
-          onChange={(e) => onSourceChange(e.target.value)}
+          onChange={(event) => onSourceChange(event.target.value)}
           className="min-h-9 rounded-md border border-border bg-surface px-2.5 text-xs text-foreground"
         >
           <option value={ALL_FILTER_VALUE}>All Sources</option>
-          {sources.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.label}
+          {sources.map((source) => (
+            <option key={source.id} value={source.id}>
+              {source.label}
             </option>
           ))}
         </select>
@@ -97,7 +102,7 @@ export function MatrixToolbar({
         <select
           aria-label="Filter by domain tag"
           value={domainTag}
-          onChange={(e) => onDomainTagChange(e.target.value)}
+          onChange={(event) => onDomainTagChange(event.target.value)}
           className="min-h-9 rounded-md border border-border bg-surface px-2.5 text-xs text-foreground"
         >
           <option value={ALL_FILTER_VALUE}>All Domains</option>
@@ -122,49 +127,14 @@ export function MatrixToolbar({
         </button>
       </div>
 
-      {selectedCount > 0 && (
-        <div className="flex flex-wrap items-center gap-2 rounded-md border border-accent bg-accent-soft px-3 py-1.5 text-xs">
-          <span className="font-medium text-foreground tabular-nums">
-            {selectedCount} selected
-          </span>
-          <select
-            aria-label="Bulk target harness"
-            value={bulkHarnessId}
-            onChange={(e) => onBulkHarnessChange(e.target.value)}
-            className="min-h-8 rounded border border-border bg-surface px-2 text-xs text-foreground"
-          >
-            {harnesses.map((h) => (
-              <option key={h.id} value={h.id}>
-                {h.displayName}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            disabled={isBulkUpdating}
-            onClick={() => onBulkApply(VISIBILITY_MODES.AUTO)}
-            className="min-h-8 rounded border border-border bg-surface-elevated px-2.5 text-xs font-medium text-status-auto hover:bg-surface-hover disabled:opacity-50"
-          >
-            Set AUTO
-          </button>
-          <button
-            type="button"
-            disabled={isBulkUpdating}
-            onClick={() => onBulkApply(VISIBILITY_MODES.MANUAL)}
-            className="min-h-8 rounded border border-border bg-surface-elevated px-2.5 text-xs font-medium text-status-manual hover:bg-surface-hover disabled:opacity-50"
-          >
-            Set MANUAL
-          </button>
-          <button
-            type="button"
-            disabled={isBulkUpdating}
-            onClick={() => onBulkApply(VISIBILITY_MODES.OFF)}
-            className="min-h-8 rounded border border-border bg-surface-elevated px-2.5 text-xs font-medium text-status-off hover:bg-surface-hover disabled:opacity-50"
-          >
-            Set OFF
-          </button>
-        </div>
-      )}
+      <MatrixBulkBar
+        selectedEntities={selectedEntities}
+        bulkHarnessId={bulkHarnessId}
+        onBulkHarnessChange={onBulkHarnessChange}
+        harnesses={harnesses}
+        onBulkApply={onBulkApply}
+        isBulkUpdating={isBulkUpdating}
+      />
     </div>
   );
 }

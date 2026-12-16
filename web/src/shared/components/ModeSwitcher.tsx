@@ -1,7 +1,7 @@
 import type { JSX } from "react";
-import type { VisibilityMode } from "../../api/types";
-import { VISIBILITY_MODE_LABELS } from "../../config/labels.config";
-import { VISIBILITY_MODES } from "../../config/workbench.config";
+import type { VisibilityMode } from "@/api/types";
+import { VISIBILITY_MODE_LABELS } from "@/config/labels.config";
+import { VISIBILITY_MODES } from "@/config/workbench.config";
 
 interface ModeSwitcherProps {
   modes: VisibilityMode[];
@@ -48,7 +48,7 @@ export function ModeSwitcher({
             disabled={disabled}
             aria-pressed={isActive}
             onClick={() => onChange(mode)}
-            className={`${tone} min-h-8 rounded px-2 text-[11px] tracking-tight transition-colors disabled:opacity-50`}
+            className={`${tone} min-h-9 rounded px-2 text-[11px] tracking-tight transition-colors disabled:opacity-50`}
           >
             {VISIBILITY_MODE_LABELS[mode]}
           </button>

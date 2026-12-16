@@ -1,19 +1,19 @@
-import type { JSX } from "react";
+import type { JSX, MouseEvent } from "react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Background, Controls, MiniMap, ReactFlow } from "@xyflow/react";
 import type { Edge, Node } from "@xyflow/react";
-import type { CatalogSnapshot, GraphEdge } from "../../api/types";
+import type { CatalogSnapshot, GraphEdge } from "@/api/types";
 import {
   ALL_FILTER_VALUE,
   DEFAULT_JEV_THRESHOLD,
-} from "../../config/workbench.config";
-import { StatusState } from "../../shared/components/StatusState";
-import { useDebouncedValue } from "../../shared/hooks/useDebouncedValue";
-import { collectDomainTags } from "../../shared/lib/entity.utils";
-import { EntityNode } from "./EntityNode";
-import { filterGraphData, layoutGraph } from "./graph.utils";
-import type { EntityNodeData } from "./graph.utils";
-import { GraphToolbar } from "./GraphToolbar";
+} from "@/config/workbench.config";
+import { EntityNode } from "@/features/graph/EntityNode";
+import { filterGraphData, layoutGraph } from "@/features/graph/graph.utils";
+import type { EntityNodeData } from "@/features/graph/graph.utils";
+import { GraphToolbar } from "@/features/graph/GraphToolbar";
+import { StatusState } from "@/shared/components/StatusState";
+import { useDebouncedValue } from "@/shared/hooks/useDebouncedValue";
+import { collectDomainTags } from "@/shared/lib/entity.utils";
 
 interface GraphScreenProps {
   snapshot: CatalogSnapshot;
@@ -50,6 +50,7 @@ export function GraphScreen({
       filterGraphData(
         snapshot.entities,
         snapshot.edges,
+        snapshot.doctorSummary.issues,
         {
           jevThreshold,
           harnessId,
@@ -63,6 +64,7 @@ export function GraphScreen({
     [
       snapshot.entities,
       snapshot.edges,
+      snapshot.doctorSummary.issues,
       jevThreshold,
       harnessId,
       domainTag,
@@ -81,9 +83,9 @@ export function GraphScreen({
       snapshot.harnesses,
       projectRoot,
       debouncedSearch,
-    ).then((res) => {
+    ).then((result) => {
       if (!cancelled) {
-        setLayout(res);
+        setLayout(result);
       }
     });
     return () => {
@@ -100,11 +102,26 @@ export function GraphScreen({
     setHideBuiltin(false);
   }, []);
 
+  const handleToggleBroken = useCallback((): void => {
+    setOnlyBrokenOrConflicts((previous) => !previous);
+  }, []);
+
+  const handleToggleHideBuiltin = useCallback((): void => {
+    setHideBuiltin((previous) => !previous);
+  }, []);
+
+  const handleNodeClick = useCallback(
+    (_event: MouseEvent, node: Node): void => {
+      onSelectEntity(node.id);
+    },
+    [onSelectEntity],
+  );
+
   const handleEdgeClick = useCallback(
-    (_event: React.MouseEvent, edge: Edge): void => {
+    (_event: MouseEvent, edge: Edge): void => {
       const raw = (edge.data as { edge?: GraphEdge } | undefined)?.edge;
       if (raw) {
-        onSelectEntity(raw.fromEntityId, raw.blockId);
+        onSelectEntity(raw.fromEntityId, raw.blockId || undefined);
       }
     },
     [onSelectEntity],
@@ -127,9 +144,9 @@ export function GraphScreen({
         onDomainTagChange={setDomainTag}
         domainTags={domainTags}
         onlyBrokenOrConflicts={onlyBrokenOrConflicts}
-        onToggleBrokenOrConflicts={() => setOnlyBrokenOrConflicts((v) => !v)}
+        onToggleBrokenOrConflicts={handleToggleBroken}
         hideBuiltin={hideBuiltin}
-        onToggleHideBuiltin={() => setHideBuiltin((v) => !v)}
+        onToggleHideBuiltin={handleToggleHideBuiltin}
       />
 
       <div className="relative flex-1">
@@ -158,7 +175,7 @@ export function GraphScreen({
             nodes={layout.nodes}
             edges={layout.edges}
             nodeTypes={NODE_TYPES}
-            onNodeClick={(_e, node) => onSelectEntity(node.id)}
+            onNodeClick={handleNodeClick}
             onEdgeClick={handleEdgeClick}
             fitView
             proOptions={{ hideAttribution: true }}

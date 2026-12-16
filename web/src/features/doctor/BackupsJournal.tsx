@@ -1,9 +1,9 @@
 import type { JSX } from "react";
 import { RotateCcw } from "lucide-react";
-import type { BackupRecord } from "../../api/types";
-import { StatusState } from "../../shared/components/StatusState";
-import { WorkbenchSkeleton } from "../../shared/components/WorkbenchSkeleton";
-import { formatTimestamp } from "../../shared/lib/formatters";
+import type { BackupRecord } from "@/api/types";
+import { StatusState } from "@/shared/components/StatusState";
+import { WorkbenchSkeleton } from "@/shared/components/WorkbenchSkeleton";
+import { formatTimestamp } from "@/shared/lib/formatters";
 
 interface BackupsJournalProps {
   backups: BackupRecord[] | undefined;

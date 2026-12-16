@@ -3,21 +3,21 @@ import { memo } from "react";
 import { Handle, Position } from "@xyflow/react";
 import type { NodeProps } from "@xyflow/react";
 import { AlertTriangle, GitBranch } from "lucide-react";
-import type { VisibilityMode } from "../../api/types";
-import { ENTITY_KIND_LABELS } from "../../config/labels.config";
-import { VISIBILITY_MODES } from "../../config/workbench.config";
-import { resolveEffectiveMode } from "../../shared/lib/entity.utils";
-import { formatCount } from "../../shared/lib/formatters";
-import type { EntityNodeData } from "./graph.utils";
+import type { VisibilityMode } from "@/api/types";
+import { ENTITY_KIND_LABELS } from "@/config/labels.config";
+import { VISIBILITY_MODES } from "@/config/workbench.config";
+import type { EntityNodeData } from "@/features/graph/graph.utils";
+import { resolveEffectiveMode } from "@/shared/lib/entity.utils";
+import { formatCount } from "@/shared/lib/formatters";
 
-function getDotClass(mode: VisibilityMode): string {
+function getBadgeClass(mode: VisibilityMode): string {
   switch (mode) {
     case VISIBILITY_MODES.AUTO:
-      return "bg-status-auto";
+      return "border-status-auto bg-status-auto-soft text-status-auto";
     case VISIBILITY_MODES.MANUAL:
-      return "bg-status-manual";
+      return "border-status-manual bg-status-manual-soft text-status-manual";
     case VISIBILITY_MODES.OFF:
-      return "bg-border";
+      return "border-border bg-surface-muted text-foreground-muted";
   }
 }
 
@@ -64,14 +64,17 @@ function EntityNodeBase({ data }: NodeProps): JSX.Element {
           {entity.sourceLabel}
         </span>
         <div className="flex items-center gap-1">
-          {harnesses.map((h) => {
-            const mode = resolveEffectiveMode(entity, h.id, projectRoot);
+          {harnesses.map((harness) => {
+            const mode = resolveEffectiveMode(entity, harness.id, projectRoot);
+            const letter = harness.displayName.slice(0, 1).toUpperCase();
             return (
               <span
-                key={h.id}
-                title={`${h.displayName}: ${mode}`}
-                className={`h-2 w-2 rounded-full ${getDotClass(mode)}`}
-              />
+                key={harness.id}
+                title={`${harness.displayName}: ${mode}`}
+                className={`inline-flex h-4 w-4 items-center justify-center rounded border text-[9px] font-semibold ${getBadgeClass(mode)}`}
+              >
+                {letter}
+              </span>
             );
           })}
         </div>

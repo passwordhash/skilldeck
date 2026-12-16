@@ -2,6 +2,7 @@ import type { z } from "zod";
 import type {
   compatibilityReportSchema,
   compatibilityStatusSchema,
+  contextLayerKindSchema,
   edgeKindSchema,
   edgeOriginSchema,
   edgeVerdictSchema,
@@ -14,14 +15,16 @@ import type {
   markdownBlockSchema,
   policyRuleSchema,
   policyScopeSchema,
+  sourceKindSchema,
   visibilityModeSchema,
   worktreeDeltaSchema,
-} from "./schemas.base";
+} from "@/api/schemas.base";
 import type {
   catalogSnapshotSchema,
   doctorIssueSchema,
   doctorSummarySchema,
   entitySchema,
+  frontmatterMetaSchema,
   graphEdgeSchema,
   jevStatusSchema,
   mountInstanceSchema,
@@ -29,7 +32,7 @@ import type {
   profileSchema,
   projectSummarySchema,
   sourceRootSchema,
-} from "./schemas";
+} from "@/api/schemas";
 import type {
   backupRecordSchema,
   bulkPolicyOutSchema,
@@ -40,9 +43,11 @@ import type {
   entityContentDetailSchema,
   jevAnalysisSummarySchema,
   setPolicyOutSchema,
-} from "./schemas.endpoints";
+} from "@/api/schemas.endpoints";
 
 export type EntityKind = z.infer<typeof entityKindSchema>;
+export type SourceKind = z.infer<typeof sourceKindSchema>;
+export type ContextLayerKind = z.infer<typeof contextLayerKindSchema>;
 export type VisibilityMode = z.infer<typeof visibilityModeSchema>;
 export type PolicyScope = z.infer<typeof policyScopeSchema>;
 export type CompatibilityStatus = z.infer<typeof compatibilityStatusSchema>;
@@ -60,6 +65,7 @@ export type HarnessDescriptor = z.infer<typeof harnessDescriptorSchema>;
 export type PolicyRule = z.infer<typeof policyRuleSchema>;
 export type CompatibilityReport = z.infer<typeof compatibilityReportSchema>;
 export type MountInstance = z.infer<typeof mountInstanceSchema>;
+export type FrontmatterMeta = z.infer<typeof frontmatterMetaSchema>;
 export type Entity = z.infer<typeof entitySchema>;
 export type GraphEdge = z.infer<typeof graphEdgeSchema>;
 export type DoctorIssue = z.infer<typeof doctorIssueSchema>;

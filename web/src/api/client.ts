@@ -1,5 +1,5 @@
 import type { ZodType, ZodTypeDef } from "zod";
-import { catalogSnapshotSchema, jevStatusSchema, profileSchema } from "./schemas";
+import { catalogSnapshotSchema, jevStatusSchema, profileSchema } from "@/api/schemas";
 import {
   backupRecordSchema,
   backupsListSchema,
@@ -10,9 +10,8 @@ import {
   edgeOverrideSchema,
   entityContentDetailSchema,
   jevAnalysisSummarySchema,
-  profilesListSchema,
   setPolicyOutSchema,
-} from "./schemas.endpoints";
+} from "@/api/schemas.endpoints";
 import type {
   BackupRecord,
   BulkPolicyOut,
@@ -30,7 +29,7 @@ import type {
   Profile,
   SetPolicyIn,
   SetPolicyOut,
-} from "./types";
+} from "@/api/types";
 
 async function requestJson<T>(
   url: string,
@@ -82,11 +81,6 @@ export function setBulkPolicies(items: SetPolicyIn[]): Promise<BulkPolicyOut> {
     method: "POST",
     body: JSON.stringify({ items }),
   });
-}
-
-export async function fetchProfiles(): Promise<Profile[]> {
-  const res = await requestJson("/api/v1/profiles", profilesListSchema);
-  return res.items;
 }
 
 export function createProfile(payload: CreateProfileIn): Promise<Profile> {
@@ -151,16 +145,16 @@ export function updateJevSettings(payload: JevSettingsIn): Promise<JevStatus> {
 }
 
 export async function applyDoctorFix(payload: DoctorFixIn): Promise<DoctorSummary> {
-  const res = await requestJson("/api/v1/doctor/fix", doctorFixOutSchema, {
+  const response = await requestJson("/api/v1/doctor/fix", doctorFixOutSchema, {
     method: "POST",
     body: JSON.stringify(payload),
   });
-  return res.doctorSummary;
+  return response.doctorSummary;
 }
 
 export async function fetchBackups(): Promise<BackupRecord[]> {
-  const res = await requestJson("/api/v1/backups", backupsListSchema);
-  return res.items;
+  const response = await requestJson("/api/v1/backups", backupsListSchema);
+  return response.items;
 }
 
 export function restoreBackup(backupId: string): Promise<BackupRecord> {

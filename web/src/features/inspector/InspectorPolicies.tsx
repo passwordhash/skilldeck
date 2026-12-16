@@ -4,13 +4,13 @@ import type {
   Entity,
   HarnessDescriptor,
   VisibilityMode,
-} from "../../api/types";
-import { COMPATIBILITY_LABELS } from "../../config/labels.config";
-import { ModeSwitcher } from "../../shared/components/ModeSwitcher";
+} from "@/api/types";
+import { COMPATIBILITY_LABELS } from "@/config/labels.config";
+import { ModeSwitcher } from "@/shared/components/ModeSwitcher";
 import {
   getSupportedModes,
   resolveEffectiveMode,
-} from "../../shared/lib/entity.utils";
+} from "@/shared/lib/entity.utils";
 
 interface InspectorPoliciesProps {
   entity: Entity;
@@ -69,18 +69,24 @@ export function InspectorPolicies({
                     </span>
                   )}
                 </div>
-                <ModeSwitcher
-                  modes={modes}
-                  value={currentMode}
-                  onChange={(mode) => onModeChange(harness, mode)}
-                  ariaLabel={`${harness.displayName} mode for ${entity.canonicalName}`}
-                  disabled={isUpdating}
-                />
+                {modes.length === 0 ? (
+                  <span className="rounded bg-surface-muted px-2 py-1 text-[11px] text-foreground-muted">
+                    Unsupported
+                  </span>
+                ) : (
+                  <ModeSwitcher
+                    modes={modes}
+                    value={currentMode}
+                    onChange={(mode) => onModeChange(harness, mode)}
+                    ariaLabel={`${harness.displayName} mode for ${entity.canonicalName}`}
+                    disabled={isUpdating}
+                  />
+                )}
               </div>
               {compat && compat.notes.length > 0 && (
                 <ul className="mt-1.5 space-y-0.5 text-[11px] text-foreground-muted">
-                  {compat.notes.map((note, idx) => (
-                    <li key={idx}>• {note}</li>
+                  {compat.notes.map((note, index) => (
+                    <li key={index}>• {note}</li>
                   ))}
                 </ul>
               )}

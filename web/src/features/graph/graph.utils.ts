@@ -1,20 +1,16 @@
 import ELK from "elkjs/lib/elk.bundled.js";
+import { MarkerType } from "@xyflow/react";
 import type { Edge, Node } from "@xyflow/react";
-import type {
-  Entity,
-  GraphEdge,
-  HarnessDescriptor,
-  VisibilityMode,
-} from "../../api/types";
+import type { Entity, GraphEdge, HarnessDescriptor } from "@/api/types";
 import {
-  ALL_FILTER_VALUE,
   EDGE_KINDS,
   EDGE_ORIGINS,
-  EDGE_VERDICTS,
-  VISIBILITY_MODES,
-} from "../../config/workbench.config";
-import { formatProbability } from "../../shared/lib/formatters";
-import { resolveEffectiveMode } from "../../shared/lib/entity.utils";
+  ENTITY_KINDS,
+} from "@/config/workbench.config";
+import { formatProbability } from "@/shared/lib/formatters";
+
+export { filterGraphData } from "@/features/graph/graph.filter";
+export type { GraphFilters } from "@/features/graph/graph.filter";
 
 export interface EntityNodeData extends Record<string, unknown> {
   entity: Entity;
@@ -23,82 +19,21 @@ export interface EntityNodeData extends Record<string, unknown> {
   highlighted: boolean;
 }
 
-export interface GraphFilters {
-  jevThreshold: number;
-  harnessId: string;
-  domainTag: string;
-  onlyBrokenOrConflicts: boolean;
-  hideBuiltin: boolean;
-  search: string;
-}
-
 const elk = new ELK();
 const NODE_WIDTH = 240;
 const NODE_HEIGHT = 86;
 
-export function filterGraphData(
-  entities: Entity[],
-  edges: GraphEdge[],
-  filters: GraphFilters,
-  projectRoot: string,
-): { entities: Entity[]; edges: GraphEdge[] } {
-  const visibleEdges = edges.filter((edge) => {
-    if (edge.verdict === EDGE_VERDICTS.DISMISSED) {
-      return false;
-    }
-    if (edge.origin === EDGE_ORIGINS.JEV && edge.probability < filters.jevThreshold) {
-      return false;
-    }
-    if (filters.onlyBrokenOrConflicts) {
-      const isConflict = edge.edgeKind === EDGE_KINDS.CONFLICTS_WITH;
-      const isBroken = edge.brokenInHarnesses.length > 0;
-      if (!isConflict && !isBroken) {
-        return false;
-      }
-    }
-    return true;
-  });
-
-  const edgeEntityIds = new Set<string>();
-  for (const edge of visibleEdges) {
-    edgeEntityIds.add(edge.fromEntityId);
-    if (edge.toEntityId) {
-      edgeEntityIds.add(edge.toEntityId);
-    }
+function resolveLayerIndex(entity: Entity, orchestratorIds: Set<string>): number {
+  if (entity.kind === ENTITY_KINDS.PROMPT) {
+    return 0;
   }
-
-  const visibleEntities = entities.filter((entity) => {
-    if (filters.hideBuiltin && entity.isBuiltin) {
-      return false;
-    }
-    if (filters.domainTag !== ALL_FILTER_VALUE && entity.domainTag !== filters.domainTag) {
-      return false;
-    }
-    if (filters.harnessId !== ALL_FILTER_VALUE) {
-      const mode: VisibilityMode = resolveEffectiveMode(
-        entity,
-        filters.harnessId,
-        projectRoot,
-      );
-      if (mode === VISIBILITY_MODES.OFF) {
-        return false;
-      }
-    }
-    if (filters.onlyBrokenOrConflicts) {
-      const matchesFlag = entity.hasBrokenDeps || entity.hasDrift;
-      if (!matchesFlag && !edgeEntityIds.has(entity.id)) {
-        return false;
-      }
-    }
-    return true;
-  });
-
-  const entityIdSet = new Set(visibleEntities.map((e) => e.id));
-  const finalEdges = visibleEdges.filter(
-    (edge) => entityIdSet.has(edge.fromEntityId) && entityIdSet.has(edge.toEntityId),
-  );
-
-  return { entities: visibleEntities, edges: finalEdges };
+  if (entity.kind === ENTITY_KINDS.AGENT) {
+    return 3;
+  }
+  if (entity.kind === ENTITY_KINDS.SKILL && orchestratorIds.has(entity.id)) {
+    return 1;
+  }
+  return 2;
 }
 
 function resolveEdgeStroke(edge: GraphEdge): string {
@@ -119,19 +54,32 @@ export async function layoutGraph(
   searchTerm: string,
 ): Promise<{ nodes: Node<EntityNodeData>[]; edges: Edge[] }> {
   const normalizedSearch = searchTerm.trim().toLowerCase();
+  const orchestratorIds = new Set<string>();
+  for (const edge of edges) {
+    if (
+      edge.edgeKind === EDGE_KINDS.SPAWNS_AGENT ||
+      edge.edgeKind === EDGE_KINDS.MANDATORY_INVOKE
+    ) {
+      orchestratorIds.add(edge.fromEntityId);
+    }
+  }
 
   const elkGraph = {
     id: "root",
     layoutOptions: {
       "elk.algorithm": "layered",
       "elk.direction": "RIGHT",
+      "elk.partitioning.activate": "true",
       "elk.spacing.nodeNode": "36",
       "elk.layered.spacing.nodeNodeBetweenLayers": "72",
     },
-    children: entities.map((e) => ({
-      id: e.id,
+    children: entities.map((entity) => ({
+      id: entity.id,
       width: NODE_WIDTH,
       height: NODE_HEIGHT,
+      layoutOptions: {
+        "elk.partitioning.partition": String(resolveLayerIndex(entity, orchestratorIds)),
+      },
     })),
     edges: edges.map((edge) => ({
       id: edge.id,
@@ -141,36 +89,40 @@ export async function layoutGraph(
   };
 
   const laidOut = await elk.layout(elkGraph);
-  const posMap = new Map<string, { x: number; y: number }>();
+  const positionMap = new Map<string, { x: number; y: number }>();
   for (const child of laidOut.children ?? []) {
-    posMap.set(child.id, { x: child.x ?? 0, y: child.y ?? 0 });
+    positionMap.set(child.id, { x: child.x ?? 0, y: child.y ?? 0 });
   }
 
   const nodes: Node<EntityNodeData>[] = entities.map((entity) => {
-    const pos = posMap.get(entity.id) ?? { x: 0, y: 0 };
+    const position = positionMap.get(entity.id) ?? { x: 0, y: 0 };
     const highlighted =
       normalizedSearch.length > 0 &&
       (entity.canonicalName.toLowerCase().includes(normalizedSearch) ||
         entity.sourceLabel.toLowerCase().includes(normalizedSearch));
-
     return {
       id: entity.id,
       type: "entityNode",
-      position: pos,
+      position,
       data: { entity, harnesses, projectRoot, highlighted },
     };
   });
 
-  const rfEdges: Edge[] = edges.map((edge) => {
+  const flowEdges: Edge[] = edges.map((edge) => {
     const isJev = edge.origin === EDGE_ORIGINS.JEV;
+    const isConflict = edge.edgeKind === EDGE_KINDS.CONFLICTS_WITH;
+    const stroke = resolveEdgeStroke(edge);
+    const arrow = { type: MarkerType.ArrowClosed, color: stroke };
     return {
       id: edge.id,
       source: edge.fromEntityId,
       target: edge.toEntityId,
       label: isJev ? formatProbability(edge.probability) : undefined,
+      markerStart: isConflict ? arrow : undefined,
+      markerEnd: arrow,
       style: {
-        stroke: resolveEdgeStroke(edge),
-        strokeWidth: edge.brokenInHarnesses.length > 0 ? 2 : 1.5,
+        stroke,
+        strokeWidth: edge.brokenInHarnesses.length > 0 || isConflict ? 2 : 1.5,
         strokeDasharray: isJev ? "5 4" : undefined,
       },
       labelStyle: {
@@ -182,5 +134,5 @@ export async function layoutGraph(
     };
   });
 
-  return { nodes, edges: rfEdges };
+  return { nodes, edges: flowEdges };
 }

@@ -12,7 +12,7 @@ import {
   triggerJevAnalyze,
   triggerScan,
   updateJevSettings,
-} from "./client";
+} from "@/api/client";
 import type {
   BackupRecord,
   BulkPolicyOut,
@@ -28,15 +28,16 @@ import type {
   Profile,
   SetPolicyIn,
   SetPolicyOut,
-} from "./types";
+} from "@/api/types";
 
 export function useScanMutation(): UseMutationResult<CatalogSnapshot, Error, void> {
-  const qc = useQueryClient();
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: triggerScan,
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["snapshot"] });
-      void qc.invalidateQueries({ queryKey: ["contextPreview"] });
+      void queryClient.invalidateQueries({ queryKey: ["snapshot"] });
+      void queryClient.invalidateQueries({ queryKey: ["contextPreview"] });
+      void queryClient.invalidateQueries({ queryKey: ["entityContent"] });
     },
   });
 }
@@ -46,12 +47,12 @@ export function useSetPolicyMutation(): UseMutationResult<
   Error,
   SetPolicyIn
 > {
-  const qc = useQueryClient();
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: setPolicy,
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["snapshot"] });
-      void qc.invalidateQueries({ queryKey: ["contextPreview"] });
+      void queryClient.invalidateQueries({ queryKey: ["snapshot"] });
+      void queryClient.invalidateQueries({ queryKey: ["contextPreview"] });
     },
   });
 }
@@ -61,12 +62,12 @@ export function useBulkPolicyMutation(): UseMutationResult<
   Error,
   SetPolicyIn[]
 > {
-  const qc = useQueryClient();
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: setBulkPolicies,
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["snapshot"] });
-      void qc.invalidateQueries({ queryKey: ["contextPreview"] });
+      void queryClient.invalidateQueries({ queryKey: ["snapshot"] });
+      void queryClient.invalidateQueries({ queryKey: ["contextPreview"] });
     },
   });
 }
@@ -76,11 +77,11 @@ export function useCreateProfileMutation(): UseMutationResult<
   Error,
   CreateProfileIn
 > {
-  const qc = useQueryClient();
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createProfile,
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["snapshot"] });
+      void queryClient.invalidateQueries({ queryKey: ["snapshot"] });
     },
   });
 }
@@ -90,12 +91,12 @@ export function useApplyProfileMutation(): UseMutationResult<
   Error,
   string
 > {
-  const qc = useQueryClient();
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: applyProfile,
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["snapshot"] });
-      void qc.invalidateQueries({ queryKey: ["contextPreview"] });
+      void queryClient.invalidateQueries({ queryKey: ["snapshot"] });
+      void queryClient.invalidateQueries({ queryKey: ["contextPreview"] });
     },
   });
 }
@@ -105,11 +106,11 @@ export function useDeleteProfileMutation(): UseMutationResult<
   Error,
   string
 > {
-  const qc = useQueryClient();
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: deleteProfile,
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["snapshot"] });
+      void queryClient.invalidateQueries({ queryKey: ["snapshot"] });
     },
   });
 }
@@ -119,12 +120,12 @@ export function useJevAnalyzeMutation(): UseMutationResult<
   Error,
   void
 > {
-  const qc = useQueryClient();
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: triggerJevAnalyze,
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["snapshot"] });
-      void qc.invalidateQueries({ queryKey: ["jevSettings"] });
+      void queryClient.invalidateQueries({ queryKey: ["snapshot"] });
+      void queryClient.invalidateQueries({ queryKey: ["jevSettings"] });
     },
   });
 }
@@ -134,11 +135,11 @@ export function useOverrideEdgeMutation(): UseMutationResult<
   Error,
   EdgeOverrideIn
 > {
-  const qc = useQueryClient();
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: overrideEdge,
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["snapshot"] });
+      void queryClient.invalidateQueries({ queryKey: ["snapshot"] });
     },
   });
 }
@@ -148,12 +149,12 @@ export function useUpdateJevSettingsMutation(): UseMutationResult<
   Error,
   JevSettingsIn
 > {
-  const qc = useQueryClient();
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: updateJevSettings,
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["jevSettings"] });
-      void qc.invalidateQueries({ queryKey: ["snapshot"] });
+      void queryClient.invalidateQueries({ queryKey: ["jevSettings"] });
+      void queryClient.invalidateQueries({ queryKey: ["snapshot"] });
     },
   });
 }
@@ -163,13 +164,14 @@ export function useDoctorFixMutation(): UseMutationResult<
   Error,
   DoctorFixIn
 > {
-  const qc = useQueryClient();
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: applyDoctorFix,
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["snapshot"] });
-      void qc.invalidateQueries({ queryKey: ["contextPreview"] });
-      void qc.invalidateQueries({ queryKey: ["backups"] });
+      void queryClient.invalidateQueries({ queryKey: ["snapshot"] });
+      void queryClient.invalidateQueries({ queryKey: ["contextPreview"] });
+      void queryClient.invalidateQueries({ queryKey: ["backups"] });
+      void queryClient.invalidateQueries({ queryKey: ["entityContent"] });
     },
   });
 }
@@ -179,12 +181,13 @@ export function useRestoreBackupMutation(): UseMutationResult<
   Error,
   string
 > {
-  const qc = useQueryClient();
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: restoreBackup,
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["snapshot"] });
-      void qc.invalidateQueries({ queryKey: ["backups"] });
+      void queryClient.invalidateQueries({ queryKey: ["snapshot"] });
+      void queryClient.invalidateQueries({ queryKey: ["backups"] });
+      void queryClient.invalidateQueries({ queryKey: ["entityContent"] });
     },
   });
 }

@@ -1,6 +1,6 @@
 import type { JSX } from "react";
-import type { ContextStackLayer } from "../../api/types";
-import { formatTokens } from "../../shared/lib/formatters";
+import type { ContextStackLayer } from "@/api/types";
+import { formatTokens } from "@/shared/lib/formatters";
 
 interface InstructionCascadeProps {
   layers: ContextStackLayer[];
@@ -30,11 +30,11 @@ export function InstructionCascade({
         {layers.map((layer) => (
           <div key={`${String(layer.order)}-${layer.filePath}`} className="p-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-foreground">
+              <span className="text-xs font-medium text-foreground tabular-nums">
                 {layer.order}. {layer.label}
               </span>
               <span
-                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                className={`rounded px-1.5 py-0.5 text-[10px] font-medium tabular-nums ${
                   layer.exists
                     ? "bg-status-auto-soft text-status-auto"
                     : "bg-surface-muted text-foreground-muted"

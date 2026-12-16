@@ -1,8 +1,8 @@
 import type { JSX } from "react";
 import { useMemo } from "react";
-import type { EntityContentDetail } from "../../api/types";
-import { StatusState } from "../../shared/components/StatusState";
-import { InspectorSourceSkeleton } from "./InspectorSourceSkeleton";
+import type { EntityContentDetail } from "@/api/types";
+import { InspectorSourceSkeleton } from "@/features/inspector/InspectorSourceSkeleton";
+import { StatusState } from "@/shared/components/StatusState";
 
 interface InspectorSourceProps {
   content: EntityContentDetail | undefined;
@@ -23,12 +23,17 @@ export function InspectorSource({
     if (!content || !activeBlockId) {
       return null;
     }
-    const block = content.blocks.find((b) => b.id === activeBlockId);
+    const block = content.blocks.find((item) => item.id === activeBlockId);
     if (!block) {
       return null;
     }
     return { start: block.lineStart, end: block.lineEnd };
   }, [content, activeBlockId]);
+
+  const lines = useMemo(
+    () => (content ? content.rawContent.split("\n") : []),
+    [content],
+  );
 
   if (isLoading) {
     return <InspectorSourceSkeleton />;
@@ -48,26 +53,24 @@ export function InspectorSource({
     );
   }
 
-  const lines = content.rawContent.split("\n");
-
   return (
     <section className="space-y-3 p-4">
       <h3 className="text-xs font-semibold text-foreground">Source File</h3>
       <div className="max-h-80 overflow-auto rounded-md border border-border bg-surface font-mono text-[11px]">
-        {lines.map((line, idx) => {
-          const lineNo = idx + 1;
+        {lines.map((line, index) => {
+          const lineNumber = index + 1;
           const isHighlighted =
             activeRange !== null &&
-            lineNo >= activeRange.start &&
-            lineNo <= activeRange.end;
+            lineNumber >= activeRange.start &&
+            lineNumber <= activeRange.end;
 
           return (
             <div
-              key={lineNo}
+              key={lineNumber}
               className={`flex px-2 py-0.5 ${isHighlighted ? "bg-accent-soft" : ""}`}
             >
               <span className="me-3 w-8 shrink-0 select-none text-end text-foreground-muted tabular-nums">
-                {lineNo}
+                {lineNumber}
               </span>
               <span className="whitespace-pre-wrap break-all text-foreground">
                 {line || " "}
@@ -90,7 +93,7 @@ export function InspectorSource({
 
       {content.worktreeDeltas.length > 0 && (
         <div className="space-y-2">
-          <h4 className="text-xs font-semibold text-foreground">
+          <h4 className="text-xs font-semibold text-foreground tabular-nums">
             Worktree Deltas ({content.worktreeDeltas.length})
           </h4>
           {content.worktreeDeltas.map((delta) => (

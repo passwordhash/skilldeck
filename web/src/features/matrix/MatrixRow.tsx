@@ -1,13 +1,13 @@
 import type { JSX } from "react";
 import { memo } from "react";
-import type { Entity, HarnessDescriptor, VisibilityMode } from "../../api/types";
-import { ENTITY_KIND_LABELS } from "../../config/labels.config";
-import { ModeSwitcher } from "../../shared/components/ModeSwitcher";
+import type { Entity, HarnessDescriptor, VisibilityMode } from "@/api/types";
+import { ENTITY_KIND_LABELS } from "@/config/labels.config";
+import { ModeSwitcher } from "@/shared/components/ModeSwitcher";
 import {
   getSupportedModes,
   resolveEffectiveMode,
-} from "../../shared/lib/entity.utils";
-import { formatCount, formatTokens } from "../../shared/lib/formatters";
+} from "@/shared/lib/entity.utils";
+import { formatCount, formatTokens } from "@/shared/lib/formatters";
 
 interface MatrixRowProps {
   entity: Entity;
@@ -49,11 +49,11 @@ function MatrixRowBase({
         <button
           type="button"
           onClick={() => onSelectEntity(entity.id)}
-          className="text-start text-xs font-semibold text-foreground hover:text-accent"
+          className="min-h-9 text-start text-xs font-semibold text-foreground hover:text-accent"
         >
           {entity.canonicalName}
         </button>
-        <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-foreground-muted">
+        <div className="flex items-center gap-1.5 text-[11px] text-foreground-muted">
           <span>{ENTITY_KIND_LABELS[entity.kind]}</span>
           <span>·</span>
           <span className="truncate">{entity.sourceLabel}</span>
@@ -64,13 +64,19 @@ function MatrixRowBase({
         const value = resolveEffectiveMode(entity, harness.id, projectRoot);
         return (
           <td key={harness.id} className="px-3 py-2">
-            <ModeSwitcher
-              modes={modes}
-              value={value}
-              onChange={(mode) => onModeChange(entity, harness, mode)}
-              ariaLabel={`${harness.displayName} mode for ${entity.canonicalName}`}
-              disabled={isUpdating}
-            />
+            {modes.length === 0 ? (
+              <span className="rounded bg-surface-muted px-2 py-1 text-[11px] text-foreground-muted">
+                Unsupported
+              </span>
+            ) : (
+              <ModeSwitcher
+                modes={modes}
+                value={value}
+                onChange={(mode) => onModeChange(entity, harness, mode)}
+                ariaLabel={`${harness.displayName} mode for ${entity.canonicalName}`}
+                disabled={isUpdating}
+              />
+            )}
           </td>
         );
       })}

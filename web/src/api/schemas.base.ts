@@ -1,10 +1,32 @@
 import { z } from "zod";
 
+export function zArray<T extends z.ZodTypeAny>(
+  item: T,
+): z.ZodEffects<z.ZodArray<T>, z.output<T>[], unknown> {
+  return z.preprocess((value) => (value == null ? [] : value), z.array(item));
+}
+
 export const entityKindSchema = z.enum([
   "skill",
   "prompt",
   "agent",
   "context_doc",
+]);
+
+export const sourceKindSchema = z.enum([
+  "harness_global",
+  "shared_global",
+  "git_repo",
+  "project",
+  "package",
+]);
+
+export const contextLayerKindSchema = z.enum([
+  "global_instructions",
+  "zone_instructions",
+  "project_instructions",
+  "subdir_instructions",
+  "append_system",
 ]);
 
 export const visibilityModeSchema = z.enum(["auto", "manual", "off"]);
@@ -77,13 +99,13 @@ export const harnessDescriptorSchema = z.object({
   displayName: z.string(),
   detectedInstalled: z.boolean(),
   globalRoot: z.string(),
-  supportedKinds: z.array(entityKindSchema).nullable().transform((v) => v ?? []),
+  supportedKinds: zArray(entityKindSchema),
   supportedModes: z
-    .record(z.string(), z.array(visibilityModeSchema))
+    .record(z.string(), zArray(visibilityModeSchema))
     .nullable()
-    .transform((v) => v ?? {}),
+    .transform((value) => value ?? {}),
   supportsProjectScope: z.boolean(),
-  convertibleKinds: z.array(entityKindSchema).nullable().transform((v) => v ?? []),
+  convertibleKinds: zArray(entityKindSchema),
 });
 
 export const policyRuleSchema = z.object({
@@ -98,8 +120,8 @@ export const policyRuleSchema = z.object({
 export const compatibilityReportSchema = z.object({
   harnessId: z.string(),
   status: compatibilityStatusSchema,
-  supportedFields: z.array(z.string()).nullable().transform((v) => v ?? []),
-  unsupportedFields: z.array(z.string()).nullable().transform((v) => v ?? []),
+  supportedFields: zArray(z.string()),
+  unsupportedFields: zArray(z.string()),
   canProjectConvert: z.boolean(),
-  notes: z.array(z.string()).nullable().transform((v) => v ?? []),
+  notes: zArray(z.string()),
 });

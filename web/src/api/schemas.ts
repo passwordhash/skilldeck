@@ -13,9 +13,11 @@ import {
   markdownBlockSchema,
   policyRuleSchema,
   policyScopeSchema,
+  sourceKindSchema,
   visibilityModeSchema,
   worktreeDeltaSchema,
-} from "./schemas.base";
+  zArray,
+} from "@/api/schemas.base";
 
 export const mountInstanceSchema = z.object({
   id: z.string(),
@@ -35,6 +37,24 @@ export const mountInstanceSchema = z.object({
   mountSha256: z.string(),
 });
 
+export const frontmatterMetaSchema = z.object({
+  name: z.string(),
+  description: z.string(),
+  argumentHint: z.string(),
+  disableModelInvocation: z.boolean(),
+  skills: zArray(z.string()),
+  excludeTools: zArray(z.string()),
+  allowImplicitInvocation: z.boolean().nullable(),
+  compatibility: z
+    .record(z.string(), z.unknown())
+    .nullable()
+    .transform((value) => value ?? {}),
+  rawFields: z
+    .record(z.string(), z.unknown())
+    .nullable()
+    .transform((value) => value ?? {}),
+});
+
 export const entitySchema = z.object({
   id: z.string(),
   kind: entityKindSchema,
@@ -46,14 +66,15 @@ export const entitySchema = z.object({
   projectRoot: z.string(),
   contentSha256: z.string(),
   description: z.string(),
-  blocks: z.array(markdownBlockSchema).nullable().transform((v) => v ?? []),
-  worktreeDeltas: z.array(worktreeDeltaSchema).nullable().transform((v) => v ?? []),
-  mounts: z.array(mountInstanceSchema).nullable().transform((v) => v ?? []),
-  policies: z.array(policyRuleSchema).nullable().transform((v) => v ?? []),
+  frontmatter: frontmatterMetaSchema,
+  blocks: zArray(markdownBlockSchema),
+  worktreeDeltas: zArray(worktreeDeltaSchema),
+  mounts: zArray(mountInstanceSchema),
+  policies: zArray(policyRuleSchema),
   compatibility: z
     .record(z.string(), compatibilityReportSchema)
     .nullable()
-    .transform((v) => v ?? {}),
+    .transform((value) => value ?? {}),
   bodyTokens: z.number(),
   descTokens: z.number(),
   domainTag: z.string(),
@@ -80,7 +101,7 @@ export const graphEdgeSchema = z.object({
   quoteText: z.string(),
   sourceSha256: z.string(),
   verdict: edgeVerdictSchema,
-  brokenInHarnesses: z.array(z.string()).nullable().transform((v) => v ?? []),
+  brokenInHarnesses: zArray(z.string()),
 });
 
 export const doctorIssueSchema = z.object({
@@ -96,7 +117,7 @@ export const doctorIssueSchema = z.object({
   targetPath: z.string(),
   canonicalPath: z.string(),
   unifiedDiff: z.string(),
-  suggestedActions: z.array(fixActionSchema).nullable().transform((v) => v ?? []),
+  suggestedActions: zArray(fixActionSchema),
 });
 
 export const doctorSummarySchema = z.object({
@@ -104,7 +125,7 @@ export const doctorSummarySchema = z.object({
   errorCount: z.number(),
   warningCount: z.number(),
   infoCount: z.number(),
-  issues: z.array(doctorIssueSchema).nullable().transform((v) => v ?? []),
+  issues: zArray(doctorIssueSchema),
 });
 
 export const jevStatusSchema = z.object({
@@ -132,14 +153,14 @@ export const profileSchema = z.object({
   id: z.string(),
   name: z.string(),
   description: z.string(),
-  entries: z.array(profileEntrySchema).nullable().transform((v) => v ?? []),
+  entries: zArray(profileEntrySchema),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
 
 export const sourceRootSchema = z.object({
   id: z.string(),
-  kind: z.string(),
+  kind: sourceKindSchema,
   rootPath: z.string(),
   label: z.string(),
   gitCommonDir: z.string(),
@@ -157,13 +178,13 @@ export const projectSummarySchema = z.object({
 });
 
 export const catalogSnapshotSchema = z.object({
-  harnesses: z.array(harnessDescriptorSchema).nullable().transform((v) => v ?? []),
-  sources: z.array(sourceRootSchema).nullable().transform((v) => v ?? []),
-  projects: z.array(projectSummarySchema).nullable().transform((v) => v ?? []),
-  entities: z.array(entitySchema).nullable().transform((v) => v ?? []),
-  edges: z.array(graphEdgeSchema).nullable().transform((v) => v ?? []),
+  harnesses: zArray(harnessDescriptorSchema),
+  sources: zArray(sourceRootSchema),
+  projects: zArray(projectSummarySchema),
+  entities: zArray(entitySchema),
+  edges: zArray(graphEdgeSchema),
   doctorSummary: doctorSummarySchema,
   jevStatus: jevStatusSchema,
-  profiles: z.array(profileSchema).nullable().transform((v) => v ?? []),
+  profiles: zArray(profileSchema),
   generatedAt: z.string(),
 });

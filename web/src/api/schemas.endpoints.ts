@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  contextLayerKindSchema,
   edgeKindSchema,
   edgeVerdictSchema,
   entityKindSchema,
@@ -8,30 +9,27 @@ import {
   policyRuleSchema,
   visibilityModeSchema,
   worktreeDeltaSchema,
-} from "./schemas.base";
-import { doctorIssueSchema, doctorSummarySchema, profileSchema } from "./schemas";
+  zArray,
+} from "@/api/schemas.base";
+import { doctorIssueSchema, doctorSummarySchema } from "@/api/schemas";
 
 export const entityContentDetailSchema = z.object({
   entityId: z.string(),
   canonicalPath: z.string(),
   rawContent: z.string(),
-  blocks: z.array(markdownBlockSchema).nullable().transform((v) => v ?? []),
+  blocks: zArray(markdownBlockSchema),
   driftDiff: z.string(),
-  worktreeDeltas: z.array(worktreeDeltaSchema).nullable().transform((v) => v ?? []),
+  worktreeDeltas: zArray(worktreeDeltaSchema),
 });
 
 export const setPolicyOutSchema = z.object({
   rule: policyRuleSchema,
-  brokenIssues: z.array(doctorIssueSchema).nullable().transform((v) => v ?? []),
+  brokenIssues: zArray(doctorIssueSchema),
 });
 
 export const bulkPolicyOutSchema = z.object({
   updatedCount: z.number(),
-  brokenIssues: z.array(doctorIssueSchema).nullable().transform((v) => v ?? []),
-});
-
-export const profilesListSchema = z.object({
-  items: z.array(profileSchema).nullable().transform((v) => v ?? []),
+  brokenIssues: zArray(doctorIssueSchema),
 });
 
 export const deleteProfileOutSchema = z.object({
@@ -40,7 +38,7 @@ export const deleteProfileOutSchema = z.object({
 
 export const contextStackLayerSchema = z.object({
   order: z.number(),
-  kind: z.string(),
+  kind: contextLayerKindSchema,
   label: z.string(),
   filePath: z.string(),
   tokens: z.number(),
@@ -63,16 +61,16 @@ export const effectiveContextItemSchema = z.object({
 export const contextPreviewSchema = z.object({
   harnessId: z.string(),
   projectRoot: z.string(),
-  layers: z.array(contextStackLayerSchema).nullable().transform((v) => v ?? []),
-  autoItems: z.array(effectiveContextItemSchema).nullable().transform((v) => v ?? []),
-  manualItems: z.array(effectiveContextItemSchema).nullable().transform((v) => v ?? []),
-  shadowedItems: z.array(effectiveContextItemSchema).nullable().transform((v) => v ?? []),
-  offItems: z.array(effectiveContextItemSchema).nullable().transform((v) => v ?? []),
-  deadWeightItems: z.array(effectiveContextItemSchema).nullable().transform((v) => v ?? []),
+  layers: zArray(contextStackLayerSchema),
+  autoItems: zArray(effectiveContextItemSchema),
+  manualItems: zArray(effectiveContextItemSchema),
+  shadowedItems: zArray(effectiveContextItemSchema),
+  offItems: zArray(effectiveContextItemSchema),
+  deadWeightItems: zArray(effectiveContextItemSchema),
   instructionTokens: z.number(),
   autoSkillTokens: z.number(),
   totalStartupTokens: z.number(),
-  nameConflicts: z.array(z.string()).nullable().transform((v) => v ?? []),
+  nameConflicts: zArray(z.string()),
 });
 
 export const jevAnalysisSummarySchema = z.object({
@@ -102,11 +100,14 @@ export const backupRecordSchema = z.object({
   summary: z.string(),
   originalPath: z.string(),
   backupDir: z.string(),
-  restoreMeta: z.record(z.string(), z.string()).nullable().transform((v) => v ?? {}),
+  restoreMeta: z
+    .record(z.string(), z.string())
+    .nullable()
+    .transform((value) => value ?? {}),
   createdAt: z.string(),
   restoredAt: z.string().nullable(),
 });
 
 export const backupsListSchema = z.object({
-  items: z.array(backupRecordSchema).nullable().transform((v) => v ?? []),
+  items: zArray(backupRecordSchema),
 });
