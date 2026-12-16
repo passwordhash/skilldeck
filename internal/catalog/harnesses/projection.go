@@ -150,7 +150,7 @@ func (p *ProjectionManager) RemoveProjection(ctx context.Context, dirPath string
 		if readErr != nil {
 			return fmt.Errorf("RemoveProjection: %w", readErr)
 		}
-		if !p.isManagedSymlinkTarget(linkTarget) {
+		if !p.isManagedSymlinkTarget(dirPath, linkTarget) {
 			return nil
 		}
 		if err := os.Remove(dirPath); err != nil {
@@ -174,17 +174,19 @@ func (p *ProjectionManager) RemoveProjection(ctx context.Context, dirPath string
 	return nil
 }
 
-func (p *ProjectionManager) isManagedSymlinkTarget(linkTarget string) bool {
-	if p.projectionRoot != "" && isUnderRoot(linkTarget, p.projectionRoot) {
+func (p *ProjectionManager) isManagedSymlinkTarget(dirPath, linkTarget string) bool {
+	resolvedTarget := linkTarget
+	if !filepath.IsAbs(resolvedTarget) {
+		resolvedTarget = filepath.Join(filepath.Dir(dirPath), linkTarget)
+	}
+	resolvedTarget = filepath.Clean(resolvedTarget)
+	if p.projectionRoot != "" && isUnderRoot(resolvedTarget, p.projectionRoot) {
 		return true
 	}
-	if pathExists(filepath.Join(linkTarget, originFileName)) {
+	if _, err := os.Lstat(filepath.Join(resolvedTarget, originFileName)); err == nil {
 		return true
 	}
-	if pathExists(filepath.Join(linkTarget, "SKILL.md")) {
-		return true
-	}
-	return !pathExists(linkTarget)
+	return false
 }
 
 func mergeCodexOpenAIYAML(sourcePath string) ([]byte, error) {

@@ -37,6 +37,14 @@ interface ProjectionOrigin {
 const ORIGIN_FILE = ".skilldeck-origin.json";
 const DISABLE_MODEL_FLAG = "disable-model-invocation: true";
 
+function withDisableModelFlag(frontmatter: string): string {
+  const lines = frontmatter
+    .split("\n")
+    .filter((line) => !line.trim().startsWith("disable-model-invocation:"));
+  lines.push(DISABLE_MODEL_FLAG);
+  return lines.join("\n");
+}
+
 function patchDisableModelInvocation(content: string): string {
   const normalized = content.replaceAll("\r\n", "\n");
   if (!normalized.startsWith("---\n")) {
@@ -45,21 +53,12 @@ function patchDisableModelInvocation(content: string): string {
   const rest = normalized.slice(4);
   const endIndex = rest.indexOf("\n---\n");
   if (endIndex >= 0) {
-    const frontmatter = rest.slice(0, endIndex);
-    const body = rest.slice(endIndex + 5);
-    const lines = frontmatter
-      .split("\n")
-      .filter((line) => !line.trim().startsWith("disable-model-invocation:"));
-    lines.push(DISABLE_MODEL_FLAG);
-    return ` + "`---\\n${lines.join(\"\\n\")}\\n---\\n${body}`" + `;
+    const frontmatter = withDisableModelFlag(rest.slice(0, endIndex));
+    return ` + "`---\\n${frontmatter}\\n---\\n${rest.slice(endIndex + 5)}`" + `;
   }
   if (rest.endsWith("\n---")) {
-    const frontmatter = rest.slice(0, -4);
-    const lines = frontmatter
-      .split("\n")
-      .filter((line) => !line.trim().startsWith("disable-model-invocation:"));
-    lines.push(DISABLE_MODEL_FLAG);
-    return ` + "`---\\n${lines.join(\"\\n\")}\\n---\\n`" + `;
+    const frontmatter = withDisableModelFlag(rest.slice(0, -4));
+    return ` + "`---\\n${frontmatter}\\n---\\n`" + `;
   }
   return ` + "`---\\n${DISABLE_MODEL_FLAG}\\n---\\n${normalized}`" + `;
 }
@@ -73,19 +72,11 @@ function resolveSourceSkillPath(canonicalPath: string): string {
 
 function resolveProjectionRoots(): string[] {
   const roots = [
-    join(
-      homedir(),
-      ".local",
-      "share",
-      "skilldeck",
-      "projections",
-      "pi",
-      "skills",
-    ),
+    join(homedir(), ".local", "share", "skilldeck", "projections", "pi", "skills"),
   ];
-  const agentDir = process.env.PI_CODING_AGENT_DIR;
-  if (agentDir && agentDir.trim() !== "") {
-    roots.push(join(agentDir.trim(), "projections", "skills"));
+  const agentDir = process.env.PI_CODING_AGENT_DIR?.trim() ?? "";
+  if (agentDir !== "") {
+    roots.push(join(agentDir, "projections", "skills"));
   }
   return roots;
 }
@@ -96,10 +87,7 @@ function extractCommandSlug(rawText: string): string {
     return "";
   }
   const withoutSlash = firstToken.slice(1).trim();
-  if (withoutSlash === "" || withoutSlash === "skilldeck") {
-    return "";
-  }
-  if (withoutSlash.startsWith("skill:")) {
+  if (withoutSlash === "" || withoutSlash === "skilldeck" || withoutSlash.startsWith("skill:")) {
     return "";
   }
   return withoutSlash;
@@ -107,15 +95,9 @@ function extractCommandSlug(rawText: string): string {
 
 async function refreshProjectionDir(projectionDir: string): Promise<void> {
   const originPath = join(projectionDir, ORIGIN_FILE);
-  let rawOrigin: string;
-  try {
-    rawOrigin = await readFile(originPath, "utf8");
-  } catch {
-    return;
-  }
   let origin: ProjectionOrigin;
   try {
-    origin = JSON.parse(rawOrigin) as ProjectionOrigin;
+    origin = JSON.parse(await readFile(originPath, "utf8")) as ProjectionOrigin;
   } catch {
     return;
   }
@@ -130,8 +112,7 @@ async function refreshProjectionDir(projectionDir: string): Promise<void> {
     return;
   }
   const currentModifiedUnix = Math.floor(sourceStats.mtimeMs / 1000);
-  const recordedModifiedUnix =
-    origin.sourceModifiedUnix ?? origin.sourceMtimeUnix ?? 0;
+  const recordedModifiedUnix = origin.sourceModifiedUnix ?? origin.sourceMtimeUnix ?? 0;
   if (currentModifiedUnix === recordedModifiedUnix) {
     return;
   }
@@ -144,16 +125,11 @@ async function refreshProjectionDir(projectionDir: string): Promise<void> {
     mode: origin.mode,
     harness` + "Id" + `: origin.harness` + "Id" + `,
   };
-  await writeFile(
-    originPath,
-    ` + "`${JSON.stringify(updatedOrigin, null, 2)}\\n`" + `,
-    "utf8",
-  );
+  await writeFile(originPath, ` + "`${JSON.stringify(updatedOrigin, null, 2)}\\n`" + `, "utf8");
 }
 
 async function syncStaleProjections(): Promise<void> {
-  const roots = resolveProjectionRoots();
-  for (const projectionsRoot of roots) {
+  for (const projectionsRoot of resolveProjectionRoots()) {
     let entries: string[];
     try {
       entries = await readdir(projectionsRoot);
@@ -161,23 +137,15 @@ async function syncStaleProjections(): Promise<void> {
       continue;
     }
     await Promise.all(
-      entries.map((entry) =>
-        refreshProjectionDir(join(projectionsRoot, entry)),
-      ),
+      entries.map((entry) => refreshProjectionDir(join(projectionsRoot, entry))),
     );
   }
 }
 
 export default function skilldeckBridgeExtension(pi: ExtensionAPI): void {
-  pi.on(
-    "session_start",
-    async (
-      _event: SessionStartEvent,
-      _ctx: ExtensionContext,
-    ): Promise<void> => {
-      await syncStaleProjections();
-    },
-  );
+  pi.on("session_start", async (_event: SessionStartEvent, _ctx: ExtensionContext): Promise<void> => {
+    await syncStaleProjections();
+  });
 
   pi.on("input", (event: InputEvent): void => {
     const rawText = typeof event.text === "string" ? event.text.trim() : "";
@@ -199,10 +167,7 @@ export default function skilldeckBridgeExtension(pi: ExtensionAPI): void {
 
   pi.registerCommand("skilldeck", {
     description: "Inspect SkillDeck status or reload Pi projections",
-    handler: async (
-      args: string,
-      ctx: ExtensionCommandContext,
-    ): Promise<void> => {
+    handler: async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
       const subcommand = args.trim().split(/\s+/)[0] ?? "status";
       switch (subcommand) {
         case "reload": {
@@ -676,13 +641,17 @@ func (a *PiAdapter) discoverMarkdownDir(params discoverPiMarkdownParams) []model
 }
 
 func (a *PiAdapter) syncSkillPolicy(ctx context.Context, item SyncPolicyItem, skillsList []string, projectionManager *ProjectionManager) ([]string, error) {
-	sharedMount := filepath.Join(a.homeDir, ".agents", "skills", item.Entity.CanonicalName)
-	piMount := filepath.Join(a.homeDir, ".pi", "agent", "skills", item.Entity.CanonicalName)
+	isProjectScope := item.Scope == models.PolicyScopeProject && item.ProjectRoot != ""
 	projectionPath := filepath.Join(projectionManager.projectionRoot, "pi", "skills", item.Entity.CanonicalName)
 	canonicalDir := item.Entity.CanonicalPath
 	if !strings.HasSuffix(canonicalDir, item.Entity.CanonicalName) && filepath.Base(canonicalDir) == "SKILL.md" {
 		canonicalDir = filepath.Dir(canonicalDir)
 	}
+	if isProjectScope {
+		return a.syncProjectSkillPolicy(ctx, item, canonicalDir, projectionPath, skillsList, projectionManager)
+	}
+	sharedMount := filepath.Join(a.homeDir, ".agents", "skills", item.Entity.CanonicalName)
+	piMount := filepath.Join(a.homeDir, ".pi", "agent", "skills", item.Entity.CanonicalName)
 	switch item.Mode {
 	case models.VisibilityModeOff:
 		skillsList = removeListEntry(skillsList, "+"+projectionPath)
@@ -728,7 +697,66 @@ func (a *PiAdapter) syncSkillPolicy(ctx context.Context, item SyncPolicyItem, sk
 	return skillsList, nil
 }
 
+func (a *PiAdapter) syncProjectSkillPolicy(ctx context.Context, item SyncPolicyItem, canonicalDir, projectionPath string, skillsList []string, projectionManager *ProjectionManager) ([]string, error) {
+	projectAgentsMount := filepath.Join(item.ProjectRoot, ".agents", "skills", item.Entity.CanonicalName)
+	projectPiMount := filepath.Join(item.ProjectRoot, ".pi", "skills", item.Entity.CanonicalName)
+	switch item.Mode {
+	case models.VisibilityModeOff:
+		skillsList = removeListEntry(skillsList, "+"+projectionPath)
+		skillsList = addUniqueListEntry(skillsList, "-"+canonicalDir)
+		if pathExists(projectAgentsMount) {
+			skillsList = addUniqueListEntry(skillsList, "-"+projectAgentsMount)
+		}
+		if pathExists(projectPiMount) {
+			skillsList = addUniqueListEntry(skillsList, "-"+projectPiMount)
+		}
+	case models.VisibilityModeManual:
+		skillsList = removeListEntry(skillsList, "-"+canonicalDir)
+		skillsList = removeListEntry(skillsList, "-"+projectAgentsMount)
+		skillsList = removeListEntry(skillsList, "-"+projectPiMount)
+		createdPath, err := projectionManager.EnsurePiManualSkill(ctx, item.Entity)
+		if err != nil {
+			return nil, fmt.Errorf("syncProjectSkillPolicy: %w", err)
+		}
+		originalMount := canonicalDir
+		if pathExists(projectAgentsMount) {
+			originalMount = projectAgentsMount
+		}
+		if pathExists(projectPiMount) {
+			originalMount = projectPiMount
+		}
+		skillsList = addUniqueListEntry(skillsList, "-"+originalMount)
+		skillsList = addUniqueListEntry(skillsList, "+"+createdPath)
+	case models.VisibilityModeAuto:
+		skillsList = removeListEntry(skillsList, "-"+canonicalDir)
+		skillsList = removeListEntry(skillsList, "-"+projectAgentsMount)
+		skillsList = removeListEntry(skillsList, "-"+projectPiMount)
+		skillsList = removeListEntry(skillsList, "+"+projectionPath)
+	}
+	return skillsList, nil
+}
+
 func (a *PiAdapter) syncPromptPolicy(item SyncPolicyItem, promptsList []string) ([]string, error) {
+	isProjectScope := item.Scope == models.PolicyScopeProject && item.ProjectRoot != ""
+	if isProjectScope {
+		projectCommandsMount := filepath.Join(item.ProjectRoot, ".agents", "commands", item.Entity.CanonicalName+".md")
+		projectPromptsMount := filepath.Join(item.ProjectRoot, ".pi", "prompts", item.Entity.CanonicalName+".md")
+		switch item.Mode {
+		case models.VisibilityModeOff:
+			promptsList = addUniqueListEntry(promptsList, "-"+item.Entity.CanonicalPath)
+			if pathExists(projectCommandsMount) {
+				promptsList = addUniqueListEntry(promptsList, "-"+projectCommandsMount)
+			}
+			if pathExists(projectPromptsMount) {
+				promptsList = addUniqueListEntry(promptsList, "-"+projectPromptsMount)
+			}
+		case models.VisibilityModeAuto:
+			promptsList = removeListEntry(promptsList, "-"+item.Entity.CanonicalPath)
+			promptsList = removeListEntry(promptsList, "-"+projectCommandsMount)
+			promptsList = removeListEntry(promptsList, "-"+projectPromptsMount)
+		}
+		return promptsList, nil
+	}
 	piPromptPath := filepath.Join(a.homeDir, ".pi", "agent", "prompts", item.Entity.CanonicalName+".md")
 	switch item.Mode {
 	case models.VisibilityModeOff:
@@ -748,6 +776,7 @@ func (a *PiAdapter) syncPromptPolicy(item SyncPolicyItem, promptsList []string) 
 }
 
 func (a *PiAdapter) syncAgentPolicy(item SyncPolicyItem, settingsMap map[string]any) error {
+	isProjectScope := item.Scope == models.PolicyScopeProject && item.ProjectRoot != ""
 	piAgentPath := filepath.Join(a.homeDir, ".pi", "agent", "agents", item.Entity.CanonicalName+".md")
 	subagentsMap, ok := settingsMap["subagents"].(map[string]any)
 	if !ok {
@@ -767,8 +796,10 @@ func (a *PiAdapter) syncAgentPolicy(item SyncPolicyItem, settingsMap map[string]
 		}
 		overrideMap["disabled"] = true
 		overridesMap[item.Entity.CanonicalName] = overrideMap
-		if err := removeSymlinkIfPresent(piAgentPath); err != nil {
-			return fmt.Errorf("syncAgentPolicy: %w", err)
+		if !isProjectScope {
+			if err := removeSymlinkIfPresent(piAgentPath); err != nil {
+				return fmt.Errorf("syncAgentPolicy: %w", err)
+			}
 		}
 	case models.VisibilityModeAuto:
 		if overrideMap, ok := overridesMap[item.Entity.CanonicalName].(map[string]any); ok {
@@ -777,7 +808,7 @@ func (a *PiAdapter) syncAgentPolicy(item SyncPolicyItem, settingsMap map[string]
 				delete(overridesMap, item.Entity.CanonicalName)
 			}
 		}
-		if !isUnderRoot(item.Entity.CanonicalPath, filepath.Join(a.homeDir, ".pi", "agent")) {
+		if !isProjectScope && !isUnderRoot(item.Entity.CanonicalPath, filepath.Join(a.homeDir, ".pi", "agent")) {
 			if err := ensureSymlink(item.Entity.CanonicalPath, piAgentPath); err != nil {
 				return fmt.Errorf("syncAgentPolicy: %w", err)
 			}
@@ -828,15 +859,15 @@ func readJSONObject(filePath string) (map[string]any, error) {
 func toStringSlice(raw any) []string {
 	items, ok := raw.([]any)
 	if !ok {
-		if strItems, isString := raw.([]string); isString {
-			return append([]string(nil), strItems...)
+		if stringItems, isString := raw.([]string); isString {
+			return append([]string(nil), stringItems...)
 		}
 		return make([]string, 0)
 	}
 	result := make([]string, 0, len(items))
 	for _, item := range items {
-		if str, ok := item.(string); ok {
-			result = append(result, str)
+		if text, ok := item.(string); ok {
+			result = append(result, text)
 		}
 	}
 	return result

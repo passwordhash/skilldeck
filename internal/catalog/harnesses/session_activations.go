@@ -60,8 +60,8 @@ func parseSessionJSONL(filePath string, harnessID models.HarnessID, fallbackTime
 		if err := json.Unmarshal([]byte(trimmed), &record); err != nil {
 			continue
 		}
-		activation, ok := parseSessionRecord(record, filePath, harnessID, fallbackTime)
-		if !ok {
+		activation := parseSessionRecord(record, filePath, harnessID, fallbackTime)
+		if activation.EntitySlug == "" {
 			continue
 		}
 		results = append(results, activation)
@@ -69,7 +69,7 @@ func parseSessionJSONL(filePath string, harnessID models.HarnessID, fallbackTime
 	return results
 }
 
-func parseSessionRecord(record map[string]any, filePath string, harnessID models.HarnessID, fallbackTime time.Time) (models.SessionActivation, bool) {
+func parseSessionRecord(record map[string]any, filePath string, harnessID models.HarnessID, fallbackTime time.Time) models.SessionActivation {
 	isCustomPrompt := firstStringField(record, "type") == "custom" && firstStringField(record, "customType") == "skilldeck:prompt"
 	dataMap, _ := record["data"].(map[string]any)
 	slug := firstStringField(record, "skill", "entitySlug", "slug", "prompt")
@@ -80,7 +80,7 @@ func parseSessionRecord(record map[string]any, filePath string, harnessID models
 		}
 	}
 	if slug == "" {
-		return models.SessionActivation{}, false
+		return models.SessionActivation{}
 	}
 	kind := models.EntityKindSkill
 	if isCustomPrompt {
@@ -129,7 +129,7 @@ func parseSessionRecord(record map[string]any, filePath string, harnessID models
 		SessionFile: filePath,
 		ActivatedAt: activatedAt,
 		Explicit:    explicit,
-	}, true
+	}
 }
 
 func parseSlashCommandSlug(raw string) string {

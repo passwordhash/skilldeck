@@ -820,6 +820,119 @@ func TestProjectionCodexOpenAIYAMLMerge(t *testing.T) {
 	}
 }
 
+func TestRemoveProjectionPreservesExternalBrokenSymlink(t *testing.T) {
+	baseDir := t.TempDir()
+	projectionRoot := filepath.Join(baseDir, "projections")
+	mustMkdirAll(t, projectionRoot)
+
+	userLink := filepath.Join(baseDir, "user-skills", "broken-skill")
+	mustMkdirAll(t, filepath.Dir(userLink))
+	missingExternalTarget := filepath.Join(baseDir, "outside", "missing-target")
+	if err := os.Symlink(missingExternalTarget, userLink); err != nil {
+		t.Fatalf("Symlink failed: %v", err)
+	}
+
+	relativeLink := filepath.Join(baseDir, "user-skills", "broken-relative")
+	if err := os.Symlink(filepath.Join("..", "outside", "missing-relative"), relativeLink); err != nil {
+		t.Fatalf("Symlink failed: %v", err)
+	}
+
+	manager := NewProjectionManager(projectionRoot)
+	if err := manager.RemoveProjection(context.Background(), userLink); err != nil {
+		t.Fatalf("RemoveProjection(userLink) failed: %v", err)
+	}
+	if _, err := os.Lstat(userLink); err != nil {
+		t.Fatalf("expected external broken symlink %s to be preserved, got %v", userLink, err)
+	}
+
+	if err := manager.RemoveProjection(context.Background(), relativeLink); err != nil {
+		t.Fatalf("RemoveProjection(relativeLink) failed: %v", err)
+	}
+	if _, err := os.Lstat(relativeLink); err != nil {
+		t.Fatalf("expected relative external broken symlink %s to be preserved, got %v", relativeLink, err)
+	}
+}
+
+func TestPiAdapterProjectScopeIsolation(t *testing.T) {
+	homeDir := t.TempDir()
+	projectionRoot := filepath.Join(t.TempDir(), "projections")
+	projectRoot := filepath.Join(t.TempDir(), "repo")
+	mustMkdirAll(t, filepath.Join(homeDir, ".pi", "agent", "skills"))
+	mustMkdirAll(t, projectRoot)
+	runGit(t, projectRoot, "init")
+
+	globalSharedSkill := filepath.Join(homeDir, ".agents", "skills", "shared-skill")
+	mustWriteFile(t, filepath.Join(globalSharedSkill, "SKILL.md"), "---\nname: shared-skill\n---\nGlobal\n")
+	globalPiLink := filepath.Join(homeDir, ".pi", "agent", "skills", "shared-skill")
+	if err := os.Symlink(globalSharedSkill, globalPiLink); err != nil {
+		t.Fatalf("Symlink failed: %v", err)
+	}
+
+	projectSkill := filepath.Join(projectRoot, ".agents", "skills", "shared-skill")
+	mustWriteFile(t, filepath.Join(projectSkill, "SKILL.md"), "---\nname: shared-skill\n---\nProject\n")
+
+	adapter := NewPiAdapter(homeDir)
+	projectEntity := models.Entity{
+		ID:            "proj-shared",
+		Kind:          models.EntityKindSkill,
+		CanonicalName: "shared-skill",
+		CanonicalPath: projectSkill,
+	}
+
+	if err := adapter.SyncPolicies(context.Background(), SyncPoliciesParams{
+		ProjectionRoot: projectionRoot,
+		Items: []SyncPolicyItem{{
+			Entity:      projectEntity,
+			Scope:       models.PolicyScopeProject,
+			ProjectRoot: projectRoot,
+			Mode:        models.VisibilityModeOff,
+		}},
+	}); err != nil {
+		t.Fatalf("SyncPolicies project off failed: %v", err)
+	}
+	if _, err := os.Lstat(globalPiLink); err != nil {
+		t.Fatalf("expected global symlink %s to remain untouched on project off: %v", globalPiLink, err)
+	}
+	projectSettings, err := readJSONObject(filepath.Join(projectRoot, ".pi", "settings.json"))
+	if err != nil {
+		t.Fatalf("readJSONObject failed: %v", err)
+	}
+	skillsList := toStringSlice(projectSettings["skills"])
+	if !containsString(skillsList, "-"+projectSkill) {
+		t.Fatalf("expected project skill exclusion -%s, got %v", projectSkill, skillsList)
+	}
+	if containsString(skillsList, "-"+globalSharedSkill) {
+		t.Fatalf("unexpected global skill exclusion -%s in project settings: %v", globalSharedSkill, skillsList)
+	}
+
+	if err := adapter.SyncPolicies(context.Background(), SyncPoliciesParams{
+		ProjectionRoot: projectionRoot,
+		Items: []SyncPolicyItem{{
+			Entity:      projectEntity,
+			Scope:       models.PolicyScopeProject,
+			ProjectRoot: projectRoot,
+			Mode:        models.VisibilityModeManual,
+		}},
+	}); err != nil {
+		t.Fatalf("SyncPolicies project manual failed: %v", err)
+	}
+	if _, err := os.Lstat(globalPiLink); err != nil {
+		t.Fatalf("expected global symlink %s to remain untouched on project manual: %v", globalPiLink, err)
+	}
+	projectSettings, err = readJSONObject(filepath.Join(projectRoot, ".pi", "settings.json"))
+	if err != nil {
+		t.Fatalf("readJSONObject failed: %v", err)
+	}
+	skillsList = toStringSlice(projectSettings["skills"])
+	expectedProjection := filepath.Join(projectionRoot, "pi", "skills", "shared-skill")
+	if !containsString(skillsList, "-"+projectSkill) || !containsString(skillsList, "+"+expectedProjection) {
+		t.Fatalf("expected project manual entries in %v", skillsList)
+	}
+	if containsString(skillsList, "-"+globalSharedSkill) {
+		t.Fatalf("unexpected global skill exclusion -%s in project manual settings: %v", globalSharedSkill, skillsList)
+	}
+}
+
 func mustMkdirAll(t *testing.T, dirPath string) {
 	t.Helper()
 	if err := os.MkdirAll(dirPath, 0o755); err != nil {
