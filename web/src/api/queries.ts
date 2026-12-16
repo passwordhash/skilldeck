@@ -6,14 +6,14 @@ import {
   fetchEntityContent,
   fetchJevSettings,
   fetchSnapshot,
-} from "./client";
+} from "@/api/client";
 import type {
   BackupRecord,
   CatalogSnapshot,
   ContextPreview,
   EntityContentDetail,
   JevStatus,
-} from "./types";
+} from "@/api/types";
 
 export {
   useApplyProfileMutation,
@@ -27,7 +27,7 @@ export {
   useScanMutation,
   useSetPolicyMutation,
   useUpdateJevSettingsMutation,
-} from "./mutations";
+} from "@/api/mutations";
 
 export const QUERY_KEYS = {
   snapshot: (projectRoot: string) => ["snapshot", projectRoot] as const,

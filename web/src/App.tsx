@@ -3,39 +3,33 @@ import { useCallback, useState } from "react";
 import {
   useApplyProfileMutation,
   useCreateProfileMutation,
+  useDeleteProfileMutation,
   useJevAnalyzeMutation,
   useJevSettingsQuery,
   useScanMutation,
   useSnapshotQuery,
   useUpdateJevSettingsMutation,
-} from "./api/queries";
-import type { JevSettingsIn } from "./api/types";
-import {
-  GLOBAL_PROJECT_VALUE,
-  WORKBENCH_TABS,
-} from "./config/workbench.config";
-import type { WorkbenchTab } from "./config/workbench.config";
-import { ContextScreen } from "./features/context/ContextScreen";
-import { DoctorScreen } from "./features/doctor/DoctorScreen";
-import { GraphScreen } from "./features/graph/GraphScreen";
-import { InspectorDrawer } from "./features/inspector/InspectorDrawer";
-import { MatrixScreen } from "./features/matrix/MatrixScreen";
-import { JevSettingsModal } from "./features/topbar/JevSettingsModal";
-import { SaveProfileModal } from "./features/topbar/SaveProfileModal";
-import { TopBar } from "./features/topbar/TopBar";
-import { StatusState } from "./shared/components/StatusState";
-import { WorkbenchSkeleton } from "./shared/components/WorkbenchSkeleton";
-import { useTheme } from "./shared/hooks/useTheme";
+} from "@/api/queries";
+import type { JevSettingsIn } from "@/api/types";
+import { GLOBAL_PROJECT_VALUE, WORKBENCH_TABS } from "@/config/workbench.config";
+import type { WorkbenchTab } from "@/config/workbench.config";
+import { InspectorDrawer } from "@/features/inspector/InspectorDrawer";
+import { JevSettingsModal } from "@/features/topbar/JevSettingsModal";
+import { SaveProfileModal } from "@/features/topbar/SaveProfileModal";
+import { TopBar } from "@/features/topbar/TopBar";
+import { ErrorBanner } from "@/shared/components/ErrorBanner";
+import { StatusState } from "@/shared/components/StatusState";
+import { WorkbenchSkeleton } from "@/shared/components/WorkbenchSkeleton";
+import { useTheme } from "@/shared/hooks/useTheme";
+import { WorkbenchViewport } from "@/WorkbenchViewport";
 
 export function App(): JSX.Element {
   const [activeTab, setActiveTab] = useState<WorkbenchTab>(WORKBENCH_TABS.GRAPH);
   const [selectedProject, setSelectedProject] = useState(GLOBAL_PROJECT_VALUE);
-  const [inspected, setInspected] = useState<{
-    entityId: string;
-    blockId: string | null;
-  } | null>(null);
+  const [inspected, setInspected] = useState<{ entityId: string; blockId: string | null } | null>(null);
   const [saveProfileOpen, setSaveProfileOpen] = useState(false);
   const [jevSettingsOpen, setJevSettingsOpen] = useState(false);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const { theme, toggleTheme } = useTheme();
   const snapshotQuery = useSnapshotQuery(selectedProject);
@@ -43,21 +37,52 @@ export function App(): JSX.Element {
   const scanMutation = useScanMutation();
   const jevAnalyzeMutation = useJevAnalyzeMutation();
   const applyProfileMutation = useApplyProfileMutation();
+  const deleteProfileMutation = useDeleteProfileMutation();
   const createProfileMutation = useCreateProfileMutation();
   const updateJevSettingsMutation = useUpdateJevSettingsMutation();
+  const snapshot = snapshotQuery.data;
 
-  const handleSelectEntity = useCallback(
-    (entityId: string, blockId?: string): void => {
-      setInspected({ entityId, blockId: blockId ?? null });
+  const handleSelectEntity = useCallback((entityId: string, blockId?: string): void => {
+    setInspected({ entityId, blockId: blockId ?? null });
+  }, []);
+
+  const handleCloseInspector = useCallback((): void => setInspected(null), []);
+  const handleError = useCallback((message: string): void => setErrorBanner(message), []);
+
+  const handleRescan = useCallback((): void => {
+    scanMutation.mutate(undefined, { onError: (error) => setErrorBanner(error.message) });
+  }, [scanMutation]);
+
+  const handleJevAnalyze = useCallback((): void => {
+    if (!snapshot?.jevStatus.configured) {
+      setJevSettingsOpen(true);
+      return;
+    }
+    jevAnalyzeMutation.mutate(undefined, { onError: (error) => setErrorBanner(error.message) });
+  }, [jevAnalyzeMutation, snapshot]);
+
+  const handleApplyProfile = useCallback(
+    (profileId: string): void => {
+      applyProfileMutation.mutate(profileId, { onError: (error) => setErrorBanner(error.message) });
     },
-    [],
+    [applyProfileMutation],
+  );
+
+  const handleDeleteProfile = useCallback(
+    (profileId: string): void => {
+      deleteProfileMutation.mutate(profileId, { onError: (error) => setErrorBanner(error.message) });
+    },
+    [deleteProfileMutation],
   );
 
   const handleSaveProfile = useCallback(
     (name: string, description: string): void => {
       createProfileMutation.mutate(
         { name, description, projectRoot: selectedProject },
-        { onSuccess: () => setSaveProfileOpen(false) },
+        {
+          onSuccess: () => setSaveProfileOpen(false),
+          onError: (error) => setErrorBanner(error.message),
+        },
       );
     },
     [createProfileMutation, selectedProject],
@@ -67,12 +92,21 @@ export function App(): JSX.Element {
     (payload: JevSettingsIn): void => {
       updateJevSettingsMutation.mutate(payload, {
         onSuccess: () => setJevSettingsOpen(false),
+        onError: (error) => setErrorBanner(error.message),
       });
     },
     [updateJevSettingsMutation],
   );
 
-  const snapshot = snapshotQuery.data;
+  const handleOpenSaveProfile = useCallback((): void => {
+    createProfileMutation.reset();
+    setSaveProfileOpen(true);
+  }, [createProfileMutation]);
+
+  const handleOpenJevSettings = useCallback((): void => {
+    updateJevSettingsMutation.reset();
+    setJevSettingsOpen(true);
+  }, [updateJevSettingsMutation]);
 
   return (
     <div className="flex h-full flex-col bg-surface text-foreground">
@@ -82,16 +116,20 @@ export function App(): JSX.Element {
         snapshot={snapshot}
         selectedProject={selectedProject}
         onProjectChange={setSelectedProject}
-        onApplyProfile={(id) => applyProfileMutation.mutate(id)}
-        onOpenSaveProfile={() => setSaveProfileOpen(true)}
-        onRescan={() => scanMutation.mutate()}
+        onApplyProfile={handleApplyProfile}
+        onDeleteProfile={handleDeleteProfile}
+        isProfileBusy={applyProfileMutation.isPending || deleteProfileMutation.isPending}
+        onOpenSaveProfile={handleOpenSaveProfile}
+        onRescan={handleRescan}
         isScanning={scanMutation.isPending}
-        onJevAnalyze={() => jevAnalyzeMutation.mutate()}
+        onJevAnalyze={handleJevAnalyze}
         isAnalyzing={jevAnalyzeMutation.isPending}
-        onOpenJevSettings={() => setJevSettingsOpen(true)}
+        onOpenJevSettings={handleOpenJevSettings}
         theme={theme}
         onToggleTheme={toggleTheme}
       />
+
+      {errorBanner && <ErrorBanner message={errorBanner} onDismiss={() => setErrorBanner(null)} />}
 
       <main className="relative min-h-0 flex-1 overflow-hidden">
         {snapshotQuery.isLoading && <WorkbenchSkeleton rows={8} />}
@@ -106,29 +144,14 @@ export function App(): JSX.Element {
             />
           </div>
         )}
-        {snapshot && activeTab === WORKBENCH_TABS.GRAPH && (
-          <GraphScreen
+        {snapshot && (
+          <WorkbenchViewport
+            activeTab={activeTab}
             snapshot={snapshot}
             projectRoot={selectedProject}
             onSelectEntity={handleSelectEntity}
+            onError={handleError}
           />
-        )}
-        {snapshot && activeTab === WORKBENCH_TABS.MATRIX && (
-          <MatrixScreen
-            snapshot={snapshot}
-            projectRoot={selectedProject}
-            onSelectEntity={handleSelectEntity}
-          />
-        )}
-        {snapshot && activeTab === WORKBENCH_TABS.CONTEXT && (
-          <ContextScreen
-            snapshot={snapshot}
-            projectRoot={selectedProject}
-            onSelectEntity={handleSelectEntity}
-          />
-        )}
-        {snapshot && activeTab === WORKBENCH_TABS.DOCTOR && (
-          <DoctorScreen snapshot={snapshot} />
         )}
       </main>
 
@@ -139,24 +162,31 @@ export function App(): JSX.Element {
           entityId={inspected.entityId}
           initialBlockId={inspected.blockId}
           projectRoot={selectedProject}
-          onClose={() => setInspected(null)}
+          onClose={handleCloseInspector}
+          onError={handleError}
         />
       )}
 
-      <SaveProfileModal
-        open={saveProfileOpen}
-        onClose={() => setSaveProfileOpen(false)}
-        onSave={handleSaveProfile}
-        isSaving={createProfileMutation.isPending}
-      />
+      {saveProfileOpen && (
+        <SaveProfileModal
+          open={saveProfileOpen}
+          onClose={() => setSaveProfileOpen(false)}
+          onSave={handleSaveProfile}
+          isSaving={createProfileMutation.isPending}
+          errorMessage={createProfileMutation.error?.message ?? null}
+        />
+      )}
 
-      <JevSettingsModal
-        open={jevSettingsOpen}
-        onClose={() => setJevSettingsOpen(false)}
-        status={jevSettingsQuery.data ?? snapshot?.jevStatus}
-        onSave={handleSaveJevSettings}
-        isSaving={updateJevSettingsMutation.isPending}
-      />
+      {jevSettingsOpen && (
+        <JevSettingsModal
+          open={jevSettingsOpen}
+          onClose={() => setJevSettingsOpen(false)}
+          status={jevSettingsQuery.data ?? snapshot?.jevStatus}
+          onSave={handleSaveJevSettings}
+          isSaving={updateJevSettingsMutation.isPending}
+          errorMessage={updateJevSettingsMutation.error?.message ?? null}
+        />
+      )}
     </div>
   );
 }

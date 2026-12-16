@@ -1,10 +1,9 @@
 import type { FormEvent, JSX } from "react";
 import { useState } from "react";
-import type { JevProvider, JevSettingsIn, JevStatus } from "../../api/types";
-import { JEV_PROVIDERS } from "../../config/workbench.config";
-import { ModalDialog } from "../../shared/components/ModalDialog";
-import { SegmentedControl } from "../../shared/components/SegmentedControl";
-import type { SegmentedOption } from "../../shared/components/SegmentedControl";
+import type { JevProvider, JevSettingsIn, JevStatus } from "@/api/types";
+import { JEV_PROVIDERS } from "@/config/workbench.config";
+import { JevSettingsFields } from "@/features/topbar/JevSettingsFields";
+import { ModalDialog } from "@/shared/components/ModalDialog";
 
 interface JevSettingsModalProps {
   open: boolean;
@@ -12,12 +11,8 @@ interface JevSettingsModalProps {
   status: JevStatus | undefined;
   onSave: (payload: JevSettingsIn) => void;
   isSaving: boolean;
+  errorMessage: string | null;
 }
-
-const PROVIDER_OPTIONS: SegmentedOption<JevProvider>[] = [
-  { value: JEV_PROVIDERS.OPENROUTER, label: "OpenRouter" },
-  { value: JEV_PROVIDERS.TYPESAFE, label: "TypeSafe" },
-];
 
 export function JevSettingsModal({
   open,
@@ -25,6 +20,7 @@ export function JevSettingsModal({
   status,
   onSave,
   isSaving,
+  errorMessage,
 }: JevSettingsModalProps): JSX.Element | null {
   const initialProvider: JevProvider =
     status?.provider === JEV_PROVIDERS.TYPESAFE
@@ -54,78 +50,28 @@ export function JevSettingsModal({
   return (
     <ModalDialog open={open} title="Jev Semantic Analyzer Settings" onClose={onClose}>
       <form onSubmit={handleSubmit} className="space-y-3">
-        <div>
-          <span className="mb-1 block text-xs font-medium text-foreground">
-            Provider
-          </span>
-          <SegmentedControl
-            options={PROVIDER_OPTIONS}
-            value={provider}
-            onChange={setProvider}
-            ariaLabel="Jev provider"
-          />
-        </div>
-
-        <div>
-          <label
-            htmlFor="jev-api-key"
-            className="block text-xs font-medium text-foreground"
+        {errorMessage && (
+          <p
+            role="alert"
+            className="rounded border border-status-danger bg-status-danger-soft px-2.5 py-2 text-xs text-status-danger"
           >
-            API Key {status?.maskedKey ? `(${status.maskedKey})` : ""}
-          </label>
-          <input
-            id="jev-api-key"
-            type="password"
-            value={apiKey}
-            onChange={(e) => setApiKey(e.target.value)}
-            placeholder="Leave blank to keep existing key"
-            className="mt-1 min-h-9 w-full rounded-md border border-border bg-surface px-2.5 text-xs text-foreground"
-          />
-        </div>
+            {errorMessage}
+          </p>
+        )}
 
-        <div>
-          <label
-            htmlFor="jev-model"
-            className="block text-xs font-medium text-foreground"
-          >
-            Model
-          </label>
-          <input
-            id="jev-model"
-            type="text"
-            value={model}
-            onChange={(e) => setModel(e.target.value)}
-            placeholder="google/gemini-2.5-flash"
-            className="mt-1 min-h-9 w-full rounded-md border border-border bg-surface px-2.5 text-xs text-foreground"
-          />
-        </div>
-
-        <div>
-          <label
-            htmlFor="jev-base-url"
-            className="block text-xs font-medium text-foreground"
-          >
-            Custom Base URL (optional)
-          </label>
-          <input
-            id="jev-base-url"
-            type="url"
-            value={baseUrl}
-            onChange={(e) => setBaseUrl(e.target.value)}
-            placeholder="https://openrouter.ai/api/v1"
-            className="mt-1 min-h-9 w-full rounded-md border border-border bg-surface px-2.5 text-xs text-foreground"
-          />
-        </div>
-
-        <label className="flex min-h-9 items-center gap-2 text-xs text-foreground">
-          <input
-            type="checkbox"
-            checked={autoAnalyzeOnScan}
-            onChange={(e) => setAutoAnalyzeOnScan(e.target.checked)}
-            className="h-4 w-4 rounded border-border"
-          />
-          <span>Auto-analyze unindexed entities on rescan</span>
-        </label>
+        <JevSettingsFields
+          provider={provider}
+          onProviderChange={setProvider}
+          apiKey={apiKey}
+          onApiKeyChange={setApiKey}
+          maskedKey={status?.maskedKey}
+          model={model}
+          onModelChange={setModel}
+          baseUrl={baseUrl}
+          onBaseUrlChange={setBaseUrl}
+          autoAnalyzeOnScan={autoAnalyzeOnScan}
+          onAutoAnalyzeChange={setAutoAnalyzeOnScan}
+        />
 
         <div className="flex justify-end gap-2 pt-2">
           <button

@@ -1,8 +1,7 @@
 import type { JSX } from "react";
-import { useState } from "react";
-import { ChevronDown, ChevronRight } from "lucide-react";
-import type { DoctorIssue, FixAction, IssueSeverity } from "../../api/types";
-import { FIX_ACTION_LABELS } from "../../config/labels.config";
+import type { DoctorIssue, FixAction, IssueSeverity } from "@/api/types";
+import { FIX_ACTION_LABELS } from "@/config/labels.config";
+import { DoctorIssueDiff } from "@/features/doctor/DoctorIssueDiff";
 
 interface DoctorIssueCardProps {
   issue: DoctorIssue;
@@ -26,8 +25,6 @@ export function DoctorIssueCard({
   onApplyFix,
   isFixing,
 }: DoctorIssueCardProps): JSX.Element {
-  const [diffOpen, setDiffOpen] = useState(false);
-
   return (
     <article className="rounded-md border border-border bg-surface-elevated p-3">
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -68,27 +65,7 @@ export function DoctorIssueCard({
         </div>
       </div>
 
-      {issue.unifiedDiff && (
-        <div className="mt-2 border-t border-border pt-2">
-          <button
-            type="button"
-            onClick={() => setDiffOpen((v) => !v)}
-            className="inline-flex min-h-8 items-center gap-1 text-xs font-medium text-foreground-muted hover:text-foreground"
-          >
-            {diffOpen ? (
-              <ChevronDown className="h-3.5 w-3.5" />
-            ) : (
-              <ChevronRight className="h-3.5 w-3.5" />
-            )}
-            <span>{diffOpen ? "Hide unified diff" : "Show unified diff"}</span>
-          </button>
-          {diffOpen && (
-            <pre className="mt-2 max-h-60 overflow-auto rounded border border-border bg-surface p-2 font-mono text-[11px] text-foreground">
-              {issue.unifiedDiff}
-            </pre>
-          )}
-        </div>
-      )}
+      {issue.unifiedDiff && <DoctorIssueDiff unifiedDiff={issue.unifiedDiff} />}
     </article>
   );
 }

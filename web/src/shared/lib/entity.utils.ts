@@ -3,18 +3,20 @@ import type {
   HarnessDescriptor,
   PolicyScope,
   VisibilityMode,
-} from "../../api/types";
-import { POLICY_SCOPES, VISIBILITY_MODES } from "../../config/workbench.config";
+} from "@/api/types";
+import { POLICY_SCOPES, VISIBILITY_MODES } from "@/config/workbench.config";
 
 export function getSupportedModes(
   harness: HarnessDescriptor,
   entityKind: Entity["kind"],
 ): VisibilityMode[] {
-  const modes = harness.supportedModes[entityKind];
-  if (modes && modes.length > 0) {
-    return modes;
+  const isSupported =
+    harness.supportedKinds.includes(entityKind) ||
+    harness.convertibleKinds.includes(entityKind);
+  if (!isSupported) {
+    return [];
   }
-  return [VISIBILITY_MODES.AUTO, VISIBILITY_MODES.MANUAL, VISIBILITY_MODES.OFF];
+  return harness.supportedModes[entityKind] ?? [];
 }
 
 export function resolveEffectiveMode(
@@ -22,12 +24,12 @@ export function resolveEffectiveMode(
   harnessId: string,
   projectRoot: string,
 ): VisibilityMode {
-  if (projectRoot) {
+  if (projectRoot !== "") {
     const projectPolicy = entity.policies.find(
-      (p) =>
-        p.harnessId === harnessId &&
-        p.scope === POLICY_SCOPES.PROJECT &&
-        p.projectRoot === projectRoot,
+      (policy) =>
+        policy.harnessId === harnessId &&
+        policy.scope === POLICY_SCOPES.PROJECT &&
+        policy.projectRoot === projectRoot,
     );
     if (projectPolicy) {
       return projectPolicy.desiredMode;
@@ -35,15 +37,34 @@ export function resolveEffectiveMode(
   }
 
   const globalPolicy = entity.policies.find(
-    (p) => p.harnessId === harnessId && p.scope === POLICY_SCOPES.GLOBAL,
+    (policy) =>
+      policy.harnessId === harnessId && policy.scope === POLICY_SCOPES.GLOBAL,
   );
   if (globalPolicy) {
     return globalPolicy.desiredMode;
   }
 
-  const mount = entity.mounts.find((m) => m.harnessId === harnessId);
-  if (mount) {
-    return mount.detectedMode;
+  if (projectRoot !== "") {
+    const projectMount = entity.mounts.find(
+      (mount) =>
+        mount.harnessId === harnessId &&
+        mount.scope === POLICY_SCOPES.PROJECT &&
+        mount.projectRoot === projectRoot &&
+        !mount.isBroken,
+    );
+    if (projectMount) {
+      return projectMount.detectedMode;
+    }
+  }
+
+  const globalMount = entity.mounts.find(
+    (mount) =>
+      mount.harnessId === harnessId &&
+      mount.scope === POLICY_SCOPES.GLOBAL &&
+      !mount.isBroken,
+  );
+  if (globalMount) {
+    return globalMount.detectedMode;
   }
 
   return VISIBILITY_MODES.OFF;

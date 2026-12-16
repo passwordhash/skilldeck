@@ -1,12 +1,12 @@
 import type { JSX } from "react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { AlertTriangle } from "lucide-react";
-import type { ContextPreview, EffectiveContextItem } from "../../api/types";
-import { CONTEXT_SECTIONS } from "../../config/workbench.config";
-import type { ContextSection } from "../../config/workbench.config";
-import { SegmentedControl } from "../../shared/components/SegmentedControl";
-import type { SegmentedOption } from "../../shared/components/SegmentedControl";
-import { formatCount, formatTokens } from "../../shared/lib/formatters";
+import type { ContextPreview, EffectiveContextItem } from "@/api/types";
+import { CONTEXT_SECTIONS } from "@/config/workbench.config";
+import type { ContextSection } from "@/config/workbench.config";
+import { SegmentedControl } from "@/shared/components/SegmentedControl";
+import type { SegmentedOption } from "@/shared/components/SegmentedControl";
+import { formatCount, formatTokens } from "@/shared/lib/formatters";
 
 interface EffectiveContextColumnProps {
   preview: ContextPreview;
@@ -35,14 +35,22 @@ export function EffectiveContextColumn({
 }: EffectiveContextColumnProps): JSX.Element {
   const [section, setSection] = useState<ContextSection>(CONTEXT_SECTIONS.AUTO);
 
-  const options: SegmentedOption<ContextSection>[] = [
-    { value: CONTEXT_SECTIONS.AUTO, label: `AUTO (${String(preview.autoItems.length)})` },
-    { value: CONTEXT_SECTIONS.MANUAL, label: `MANUAL (${String(preview.manualItems.length)})` },
-    { value: CONTEXT_SECTIONS.SHADOWED, label: `SHADOWED (${String(preview.shadowedItems.length)})` },
-    { value: CONTEXT_SECTIONS.OFF, label: `OFF (${String(preview.offItems.length)})` },
-  ];
+  const options = useMemo<SegmentedOption<ContextSection>[]>(
+    () => [
+      { value: CONTEXT_SECTIONS.AUTO, label: `AUTO (${String(preview.autoItems.length)})` },
+      { value: CONTEXT_SECTIONS.MANUAL, label: `MANUAL (${String(preview.manualItems.length)})` },
+      { value: CONTEXT_SECTIONS.SHADOWED, label: `SHADOWED (${String(preview.shadowedItems.length)})` },
+      { value: CONTEXT_SECTIONS.OFF, label: `OFF (${String(preview.offItems.length)})` },
+    ],
+    [
+      preview.autoItems.length,
+      preview.manualItems.length,
+      preview.shadowedItems.length,
+      preview.offItems.length,
+    ],
+  );
 
-  const items = selectItems(preview, section);
+  const items = useMemo(() => selectItems(preview, section), [preview, section]);
 
   return (
     <section className="flex flex-col rounded-md border border-border bg-surface-elevated">
@@ -56,13 +64,11 @@ export function EffectiveContextColumn({
       {preview.nameConflicts.length > 0 && (
         <div className="flex items-start gap-2 border-b border-border bg-status-warning-soft px-3 py-2 text-xs text-status-warning">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <div>
-            Name conflicts: {preview.nameConflicts.join(", ")}
-          </div>
+          <div>Name conflicts: {preview.nameConflicts.join(", ")}</div>
         </div>
       )}
 
-      <div className="border-b border-border p-2">
+      <div className="border-b border-border p-2 tabular-nums">
         <SegmentedControl
           options={options}
           value={section}
@@ -74,9 +80,7 @@ export function EffectiveContextColumn({
 
       <div className="divide-y divide-border">
         {items.length === 0 && (
-          <p className="p-3 text-xs text-foreground-muted">
-            No items in this bucket.
-          </p>
+          <p className="p-3 text-xs text-foreground-muted">No items in this bucket.</p>
         )}
         {items.map((item) => (
           <div key={`${item.entityId}-${item.sourcePath}`} className="p-3">
@@ -84,7 +88,7 @@ export function EffectiveContextColumn({
               <button
                 type="button"
                 onClick={() => onSelectEntity(item.entityId)}
-                className="truncate text-start text-xs font-semibold text-foreground hover:text-accent"
+                className="min-h-9 truncate text-start text-xs font-semibold text-foreground hover:text-accent"
               >
                 {item.canonicalName}
               </button>

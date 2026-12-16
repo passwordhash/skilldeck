@@ -1,23 +1,24 @@
 import type { JSX } from "react";
 import { Search } from "lucide-react";
-import type { HarnessDescriptor } from "../../api/types";
+import type { HarnessDescriptor } from "@/api/types";
 import {
   ALL_FILTER_VALUE,
   MAX_JEV_THRESHOLD,
   MIN_JEV_THRESHOLD,
-} from "../../config/workbench.config";
-import { formatProbability } from "../../shared/lib/formatters";
+} from "@/config/workbench.config";
+import { GraphToolbarToggles } from "@/features/graph/GraphToolbarToggles";
+import { formatProbability } from "@/shared/lib/formatters";
 
 interface GraphToolbarProps {
   search: string;
-  onSearchChange: (val: string) => void;
+  onSearchChange: (value: string) => void;
   jevThreshold: number;
-  onJevThresholdChange: (val: number) => void;
+  onJevThresholdChange: (value: number) => void;
   harnessId: string;
-  onHarnessChange: (val: string) => void;
+  onHarnessChange: (value: string) => void;
   harnesses: HarnessDescriptor[];
   domainTag: string;
-  onDomainTagChange: (val: string) => void;
+  onDomainTagChange: (value: string) => void;
   domainTags: string[];
   onlyBrokenOrConflicts: boolean;
   onToggleBrokenOrConflicts: () => void;
@@ -49,7 +50,7 @@ export function GraphToolbar({
           type="search"
           aria-label="Highlight graph nodes"
           value={search}
-          onChange={(e) => onSearchChange(e.target.value)}
+          onChange={(event) => onSearchChange(event.target.value)}
           placeholder="Highlight node..."
           className="min-h-9 w-full rounded-md border border-border bg-surface pe-2.5 ps-8 text-xs text-foreground"
         />
@@ -63,7 +64,7 @@ export function GraphToolbar({
           max={MAX_JEV_THRESHOLD}
           step={0.05}
           value={jevThreshold}
-          onChange={(e) => onJevThresholdChange(Number(e.target.value))}
+          onChange={(event) => onJevThresholdChange(Number(event.target.value))}
           className="w-20"
         />
         <span className="w-8 text-end font-medium tabular-nums">
@@ -74,13 +75,13 @@ export function GraphToolbar({
       <select
         aria-label="Filter by harness"
         value={harnessId}
-        onChange={(e) => onHarnessChange(e.target.value)}
+        onChange={(event) => onHarnessChange(event.target.value)}
         className="min-h-9 rounded-md border border-border bg-surface px-2.5 text-xs text-foreground"
       >
         <option value={ALL_FILTER_VALUE}>All Harnesses</option>
-        {harnesses.map((h) => (
-          <option key={h.id} value={h.id}>
-            {h.displayName}
+        {harnesses.map((harness) => (
+          <option key={harness.id} value={harness.id}>
+            {harness.displayName}
           </option>
         ))}
       </select>
@@ -88,7 +89,7 @@ export function GraphToolbar({
       <select
         aria-label="Filter by domain tag"
         value={domainTag}
-        onChange={(e) => onDomainTagChange(e.target.value)}
+        onChange={(event) => onDomainTagChange(event.target.value)}
         className="min-h-9 rounded-md border border-border bg-surface px-2.5 text-xs text-foreground"
       >
         <option value={ALL_FILTER_VALUE}>All Domains</option>
@@ -99,31 +100,12 @@ export function GraphToolbar({
         ))}
       </select>
 
-      <button
-        type="button"
-        aria-pressed={onlyBrokenOrConflicts}
-        onClick={onToggleBrokenOrConflicts}
-        className={`min-h-9 rounded-md border px-2.5 text-xs font-medium ${
-          onlyBrokenOrConflicts
-            ? "border-status-danger bg-status-danger-soft text-status-danger"
-            : "border-border bg-surface text-foreground hover:bg-surface-hover"
-        }`}
-      >
-        Only Broken / Conflicts
-      </button>
-
-      <button
-        type="button"
-        aria-pressed={hideBuiltin}
-        onClick={onToggleHideBuiltin}
-        className={`min-h-9 rounded-md border px-2.5 text-xs font-medium ${
-          hideBuiltin
-            ? "border-accent bg-accent-soft text-accent"
-            : "border-border bg-surface text-foreground hover:bg-surface-hover"
-        }`}
-      >
-        Hide Built-in
-      </button>
+      <GraphToolbarToggles
+        onlyBrokenOrConflicts={onlyBrokenOrConflicts}
+        onToggleBrokenOrConflicts={onToggleBrokenOrConflicts}
+        hideBuiltin={hideBuiltin}
+        onToggleHideBuiltin={onToggleHideBuiltin}
+      />
     </div>
   );
 }

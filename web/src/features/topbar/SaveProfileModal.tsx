@@ -1,12 +1,13 @@
 import type { FormEvent, JSX } from "react";
 import { useState } from "react";
-import { ModalDialog } from "../../shared/components/ModalDialog";
+import { ModalDialog } from "@/shared/components/ModalDialog";
 
 interface SaveProfileModalProps {
   open: boolean;
   onClose: () => void;
   onSave: (name: string, description: string) => void;
   isSaving: boolean;
+  errorMessage: string | null;
 }
 
 export function SaveProfileModal({
@@ -14,6 +15,7 @@ export function SaveProfileModal({
   onClose,
   onSave,
   isSaving,
+  errorMessage,
 }: SaveProfileModalProps): JSX.Element | null {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -25,18 +27,22 @@ export function SaveProfileModal({
       return;
     }
     onSave(trimmed, description.trim());
-    setName("");
-    setDescription("");
   };
 
   return (
     <ModalDialog open={open} title="Save Profile Preset" onClose={onClose}>
       <form onSubmit={handleSubmit} className="space-y-3">
-        <div>
-          <label
-            htmlFor="profile-name"
-            className="block text-xs font-medium text-foreground"
+        {errorMessage && (
+          <p
+            role="alert"
+            className="rounded border border-status-danger bg-status-danger-soft px-2.5 py-2 text-xs text-status-danger"
           >
+            {errorMessage}
+          </p>
+        )}
+
+        <div>
+          <label htmlFor="profile-name" className="block text-xs font-medium text-foreground">
             Preset Name
           </label>
           <input
@@ -44,7 +50,7 @@ export function SaveProfileModal({
             type="text"
             required
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(event) => setName(event.target.value)}
             placeholder="e.g. Focused Go Backend"
             className="mt-1 min-h-9 w-full rounded-md border border-border bg-surface px-2.5 text-xs text-foreground"
           />
@@ -61,7 +67,7 @@ export function SaveProfileModal({
             id="profile-description"
             rows={2}
             value={description}
-            onChange={(e) => setDescription(e.target.value)}
+            onChange={(event) => setDescription(event.target.value)}
             placeholder="Optional notes about this preset"
             className="mt-1 w-full rounded-md border border-border bg-surface p-2 text-xs text-foreground"
           />

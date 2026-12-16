@@ -18,8 +18,8 @@ export function formatTokens(tokens: number): string {
   return `${integerFormatter.format(tokens)} tok`;
 }
 
-export function formatProbability(prob: number): string {
-  return prob.toFixed(2);
+export function formatProbability(probability: number): string {
+  return probability.toFixed(2);
 }
 
 export function formatLineRange(start: number, end: number): string {

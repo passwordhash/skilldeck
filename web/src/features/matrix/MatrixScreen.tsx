@@ -1,62 +1,50 @@
 import type { JSX } from "react";
 import { useCallback, useMemo, useState } from "react";
-import {
-  useBulkPolicyMutation,
-  useSetPolicyMutation,
-} from "../../api/queries";
+import { useBulkPolicyMutation, useSetPolicyMutation } from "@/api/queries";
 import type {
   CatalogSnapshot,
   Entity,
   HarnessDescriptor,
-  SetPolicyIn,
   VisibilityMode,
-} from "../../api/types";
+} from "@/api/types";
+import { ALL_FILTER_VALUE, MATRIX_KIND_FILTERS } from "@/config/workbench.config";
+import type { MatrixKindFilter } from "@/config/workbench.config";
 import {
-  ALL_FILTER_VALUE,
-  MATRIX_KIND_FILTERS,
-} from "../../config/workbench.config";
-import type { MatrixKindFilter } from "../../config/workbench.config";
-import { StatusState } from "../../shared/components/StatusState";
-import { useDebouncedValue } from "../../shared/hooks/useDebouncedValue";
-import {
-  collectDomainTags,
-  resolvePolicyScope,
-} from "../../shared/lib/entity.utils";
-import { filterMatrixEntities } from "./matrix.utils";
-import { MatrixTable } from "./MatrixTable";
-import { MatrixToolbar } from "./MatrixToolbar";
+  buildBulkPolicyItems,
+  filterMatrixEntities,
+} from "@/features/matrix/matrix.utils";
+import { MatrixTable } from "@/features/matrix/MatrixTable";
+import { MatrixToolbar } from "@/features/matrix/MatrixToolbar";
+import { StatusState } from "@/shared/components/StatusState";
+import { useDebouncedValue } from "@/shared/hooks/useDebouncedValue";
+import { collectDomainTags, resolvePolicyScope } from "@/shared/lib/entity.utils";
 
 interface MatrixScreenProps {
   snapshot: CatalogSnapshot;
   projectRoot: string;
   onSelectEntity: (entityId: string) => void;
+  onError: (message: string) => void;
 }
 
 export function MatrixScreen({
   snapshot,
   projectRoot,
   onSelectEntity,
+  onError,
 }: MatrixScreenProps): JSX.Element {
   const [search, setSearch] = useState("");
-  const [kindFilter, setKindFilter] = useState<MatrixKindFilter>(
-    MATRIX_KIND_FILTERS.ALL,
-  );
+  const [kindFilter, setKindFilter] = useState<MatrixKindFilter>(MATRIX_KIND_FILTERS.ALL);
   const [sourceId, setSourceId] = useState(ALL_FILTER_VALUE);
   const [domainTag, setDomainTag] = useState(ALL_FILTER_VALUE);
   const [onlyUnusedAuto, setOnlyUnusedAuto] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
-  const [bulkHarnessId, setBulkHarnessId] = useState(
-    snapshot.harnesses[0]?.id ?? "",
-  );
+  const [bulkHarnessId, setBulkHarnessId] = useState(snapshot.harnesses[0]?.id ?? "");
 
   const debouncedSearch = useDebouncedValue(search);
   const setPolicyMutation = useSetPolicyMutation();
   const bulkMutation = useBulkPolicyMutation();
 
-  const domainTags = useMemo(
-    () => collectDomainTags(snapshot.entities),
-    [snapshot.entities],
-  );
+  const domainTags = useMemo(() => collectDomainTags(snapshot.entities), [snapshot.entities]);
 
   const filteredEntities = useMemo(
     () =>
@@ -80,9 +68,16 @@ export function MatrixScreen({
     ],
   );
 
+  const selectedEntities = useMemo(
+    () => snapshot.entities.filter((entity) => selectedIds.has(entity.id)),
+    [snapshot.entities, selectedIds],
+  );
+
+  const activeBulkHarnessId = bulkHarnessId || (snapshot.harnesses[0]?.id ?? "");
+
   const handleToggleSelect = useCallback((entityId: string): void => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
+    setSelectedIds((previous) => {
+      const next = new Set(previous);
       if (next.has(entityId)) {
         next.delete(entityId);
       } else {
@@ -92,38 +87,41 @@ export function MatrixScreen({
     });
   }, []);
 
+  const handleToggleUnusedAuto = useCallback((): void => {
+    setOnlyUnusedAuto((previous) => !previous);
+  }, []);
+
   const handleModeChange = useCallback(
     (entity: Entity, harness: HarnessDescriptor, mode: VisibilityMode): void => {
-      setPolicyMutation.mutate({
-        entityId: entity.id,
-        harnessId: harness.id,
-        scope: resolvePolicyScope(harness, projectRoot),
-        projectRoot,
-        mode,
-      });
+      setPolicyMutation.mutate(
+        {
+          entityId: entity.id,
+          harnessId: harness.id,
+          scope: resolvePolicyScope(harness, projectRoot),
+          projectRoot,
+          mode,
+        },
+        { onError: (error) => onError(error.message) },
+      );
     },
-    [projectRoot, setPolicyMutation],
+    [projectRoot, setPolicyMutation, onError],
   );
 
   const handleBulkApply = useCallback(
     (mode: VisibilityMode): void => {
-      const targetHarness = snapshot.harnesses.find((h) => h.id === bulkHarnessId);
-      if (!targetHarness || selectedIds.size === 0) {
+      const targetHarness = snapshot.harnesses.find(
+        (harness) => harness.id === activeBulkHarnessId,
+      );
+      const items = buildBulkPolicyItems(selectedEntities, targetHarness, projectRoot, mode);
+      if (items.length === 0) {
         return;
       }
-      const scope = resolvePolicyScope(targetHarness, projectRoot);
-      const items: SetPolicyIn[] = Array.from(selectedIds).map((entityId) => ({
-        entityId,
-        harnessId: targetHarness.id,
-        scope,
-        projectRoot,
-        mode,
-      }));
       bulkMutation.mutate(items, {
         onSuccess: () => setSelectedIds(new Set()),
+        onError: (error) => onError(error.message),
       });
     },
-    [snapshot.harnesses, bulkHarnessId, selectedIds, projectRoot, bulkMutation],
+    [snapshot.harnesses, activeBulkHarnessId, selectedEntities, projectRoot, bulkMutation, onError],
   );
 
   const handleResetFilters = useCallback((): void => {
@@ -151,9 +149,9 @@ export function MatrixScreen({
         onDomainTagChange={setDomainTag}
         domainTags={domainTags}
         onlyUnusedAuto={onlyUnusedAuto}
-        onToggleUnusedAuto={() => setOnlyUnusedAuto((v) => !v)}
-        selectedCount={selectedIds.size}
-        bulkHarnessId={bulkHarnessId || (snapshot.harnesses[0]?.id ?? "")}
+        onToggleUnusedAuto={handleToggleUnusedAuto}
+        selectedEntities={selectedEntities}
+        bulkHarnessId={activeBulkHarnessId}
         onBulkHarnessChange={setBulkHarnessId}
         harnesses={snapshot.harnesses}
         onBulkApply={handleBulkApply}

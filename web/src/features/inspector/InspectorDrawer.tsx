@@ -1,28 +1,22 @@
 import type { JSX } from "react";
-import { useCallback, useMemo, useState } from "react";
-import { Copy, ExternalLink, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   useEntityContentQuery,
   useOverrideEdgeMutation,
   useSetPolicyMutation,
-} from "../../api/queries";
+} from "@/api/queries";
 import type {
   CatalogSnapshot,
   EdgeVerdict,
   GraphEdge,
   HarnessDescriptor,
   VisibilityMode,
-} from "../../api/types";
-import { ENTITY_KIND_LABELS } from "../../config/labels.config";
-import { resolvePolicyScope } from "../../shared/lib/entity.utils";
-import {
-  buildEditorUri,
-  formatCount,
-  formatTokens,
-} from "../../shared/lib/formatters";
-import { InspectorEdges } from "./InspectorEdges";
-import { InspectorPolicies } from "./InspectorPolicies";
-import { InspectorSource } from "./InspectorSource";
+} from "@/api/types";
+import { InspectorEdges } from "@/features/inspector/InspectorEdges";
+import { InspectorHeader } from "@/features/inspector/InspectorHeader";
+import { InspectorPolicies } from "@/features/inspector/InspectorPolicies";
+import { InspectorSource } from "@/features/inspector/InspectorSource";
+import { resolvePolicyScope } from "@/shared/lib/entity.utils";
 
 interface InspectorDrawerProps {
   snapshot: CatalogSnapshot;
@@ -30,6 +24,7 @@ interface InspectorDrawerProps {
   initialBlockId: string | null;
   projectRoot: string;
   onClose: () => void;
+  onError: (message: string) => void;
 }
 
 export function InspectorDrawer({
@@ -38,14 +33,26 @@ export function InspectorDrawer({
   initialBlockId,
   projectRoot,
   onClose,
+  onError,
 }: InspectorDrawerProps): JSX.Element | null {
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(
     initialBlockId,
   );
-  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [onClose]);
 
   const entity = useMemo(
-    () => snapshot.entities.find((e) => e.id === entityId) ?? null,
+    () => snapshot.entities.find((item) => item.id === entityId) ?? null,
     [snapshot.entities, entityId],
   );
 
@@ -66,124 +73,81 @@ export function InspectorDrawer({
       if (!entity) {
         return;
       }
-      setPolicyMutation.mutate({
-        entityId: entity.id,
-        harnessId: harness.id,
-        scope: resolvePolicyScope(harness, projectRoot),
-        projectRoot,
-        mode,
-      });
+      setPolicyMutation.mutate(
+        {
+          entityId: entity.id,
+          harnessId: harness.id,
+          scope: resolvePolicyScope(harness, projectRoot),
+          projectRoot,
+          mode,
+        },
+        { onError: (error) => onError(error.message) },
+      );
     },
-    [entity, projectRoot, setPolicyMutation],
+    [entity, projectRoot, setPolicyMutation, onError],
   );
 
   const handleOverrideEdge = useCallback(
     (edge: GraphEdge, verdict: EdgeVerdict): void => {
-      overrideEdgeMutation.mutate({
-        fromEntityId: edge.fromEntityId,
-        targetSlug: edge.targetSlug,
-        edgeKind: edge.edgeKind,
-        verdict,
-      });
+      overrideEdgeMutation.mutate(
+        {
+          fromEntityId: edge.fromEntityId,
+          targetSlug: edge.targetSlug,
+          edgeKind: edge.edgeKind,
+          verdict,
+        },
+        { onError: (error) => onError(error.message) },
+      );
     },
-    [overrideEdgeMutation],
+    [overrideEdgeMutation, onError],
   );
 
-  const handleCopyPath = useCallback((): void => {
-    if (!entity) {
-      return;
-    }
-    void navigator.clipboard.writeText(entity.canonicalPath).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    });
-  }, [entity]);
+  const handleSelectBlock = useCallback((blockId: string): void => {
+    setSelectedBlockId(blockId || null);
+  }, []);
 
   if (!entity) {
     return null;
   }
 
   return (
-    <aside
-      aria-label="Entity inspector"
-      className="fixed inset-y-0 end-0 z-40 flex w-full max-w-lg flex-col border-s border-border bg-surface-elevated"
-    >
-      <div className="flex items-start justify-between gap-2 border-b border-border p-4">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="rounded bg-surface-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground-muted">
-              {ENTITY_KIND_LABELS[entity.kind]}
-            </span>
-            <span className="text-[11px] text-foreground-muted tabular-nums">
-              {formatTokens(entity.descTokens)} · {formatCount(entity.activations30d)} runs
-            </span>
-          </div>
-          <h2 className="mt-1 truncate text-sm font-semibold text-foreground">
-            {entity.canonicalName}
-          </h2>
-          <p className="truncate font-mono text-[11px] text-foreground-muted">
-            {entity.canonicalPath}
-          </p>
+    <div className="fixed inset-0 z-40">
+      <button
+        type="button"
+        aria-label="Close inspector backdrop"
+        onClick={onClose}
+        className="fixed inset-0 bg-surface-overlay"
+      />
+      <aside
+        aria-label="Entity inspector"
+        className="fixed inset-y-0 end-0 z-10 flex w-full max-w-lg flex-col border-s border-border bg-surface-elevated"
+      >
+        <InspectorHeader entity={entity} onClose={onClose} />
+        <div className="flex-1 overflow-y-auto">
+          <InspectorPolicies
+            entity={entity}
+            harnesses={snapshot.harnesses}
+            projectRoot={projectRoot}
+            onModeChange={handleModeChange}
+            isUpdating={setPolicyMutation.isPending}
+          />
+          <InspectorEdges
+            entityId={entity.id}
+            edges={snapshot.edges}
+            entityNameById={entityNameById}
+            onSelectBlock={handleSelectBlock}
+            onOverrideEdge={handleOverrideEdge}
+            isUpdating={overrideEdgeMutation.isPending}
+          />
+          <InspectorSource
+            content={contentQuery.data}
+            isLoading={contentQuery.isLoading}
+            isError={contentQuery.isError}
+            onRetry={() => void contentQuery.refetch()}
+            activeBlockId={selectedBlockId ?? initialBlockId}
+          />
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close inspector"
-          className="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded text-foreground-muted hover:bg-surface-hover hover:text-foreground"
-        >
-          <X className="h-4 w-4" />
-        </button>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2">
-        <a
-          href={buildEditorUri("zed", entity.canonicalPath)}
-          className="inline-flex min-h-9 items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 text-xs font-medium text-foreground hover:bg-surface-hover"
-        >
-          <ExternalLink className="h-3.5 w-3.5" />
-          <span>Open in Zed</span>
-        </a>
-        <a
-          href={buildEditorUri("vscode", entity.canonicalPath)}
-          className="inline-flex min-h-9 items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 text-xs font-medium text-foreground hover:bg-surface-hover"
-        >
-          <ExternalLink className="h-3.5 w-3.5" />
-          <span>Open in VS Code</span>
-        </a>
-        <button
-          type="button"
-          onClick={handleCopyPath}
-          className="inline-flex min-h-9 items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 text-xs font-medium text-foreground hover:bg-surface-hover"
-        >
-          <Copy className="h-3.5 w-3.5" />
-          <span>{copied ? "Copied" : "Copy Path"}</span>
-        </button>
-      </div>
-
-      <div className="flex-1 overflow-y-auto">
-        <InspectorPolicies
-          entity={entity}
-          harnesses={snapshot.harnesses}
-          projectRoot={projectRoot}
-          onModeChange={handleModeChange}
-          isUpdating={setPolicyMutation.isPending}
-        />
-        <InspectorEdges
-          entityId={entity.id}
-          edges={snapshot.edges}
-          entityNameById={entityNameById}
-          onSelectBlock={setSelectedBlockId}
-          onOverrideEdge={handleOverrideEdge}
-          isUpdating={overrideEdgeMutation.isPending}
-        />
-        <InspectorSource
-          content={contentQuery.data}
-          isLoading={contentQuery.isLoading}
-          isError={contentQuery.isError}
-          onRetry={() => void contentQuery.refetch()}
-          activeBlockId={selectedBlockId ?? initialBlockId}
-        />
-      </div>
-    </aside>
+      </aside>
+    </div>
   );
 }

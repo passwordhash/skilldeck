@@ -5,7 +5,7 @@ import type {
   FixAction,
   IssueKind,
   VisibilityMode,
-} from "../api/types";
+} from "@/api/types";
 
 export const ENTITY_KIND_LABELS: Record<EntityKind, string> = {
   skill: "Skill",

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { THEME_MODES, THEME_STORAGE_KEY } from "../../config/workbench.config";
-import type { ThemeMode } from "../../config/workbench.config";
+import { THEME_MODES, THEME_STORAGE_KEY } from "@/config/workbench.config";
+import type { ThemeMode } from "@/config/workbench.config";
 
 function resolveInitialTheme(): ThemeMode {
   const stored = window.localStorage.getItem(THEME_STORAGE_KEY);

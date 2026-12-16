@@ -3,28 +3,29 @@ import { useCallback, useMemo, useState } from "react";
 import {
   useContextPreviewQuery,
   useSetPolicyMutation,
-} from "../../api/queries";
-import type { CatalogSnapshot } from "../../api/types";
-import { VISIBILITY_MODES } from "../../config/workbench.config";
-import { SegmentedControl } from "../../shared/components/SegmentedControl";
-import type { SegmentedOption } from "../../shared/components/SegmentedControl";
-import { StatusState } from "../../shared/components/StatusState";
-import { WorkbenchSkeleton } from "../../shared/components/WorkbenchSkeleton";
-import { resolvePolicyScope } from "../../shared/lib/entity.utils";
-import { DeadWeightColumn } from "./DeadWeightColumn";
-import { EffectiveContextColumn } from "./EffectiveContextColumn";
-import { InstructionCascade } from "./InstructionCascade";
+} from "@/api/queries";
+import type { CatalogSnapshot, VisibilityMode } from "@/api/types";
+import { DeadWeightColumn } from "@/features/context/DeadWeightColumn";
+import { EffectiveContextColumn } from "@/features/context/EffectiveContextColumn";
+import { InstructionCascade } from "@/features/context/InstructionCascade";
+import { SegmentedControl } from "@/shared/components/SegmentedControl";
+import type { SegmentedOption } from "@/shared/components/SegmentedControl";
+import { StatusState } from "@/shared/components/StatusState";
+import { WorkbenchSkeleton } from "@/shared/components/WorkbenchSkeleton";
+import { resolvePolicyScope } from "@/shared/lib/entity.utils";
 
 interface ContextScreenProps {
   snapshot: CatalogSnapshot;
   projectRoot: string;
   onSelectEntity: (entityId: string) => void;
+  onError: (message: string) => void;
 }
 
 export function ContextScreen({
   snapshot,
   projectRoot,
   onSelectEntity,
+  onError,
 }: ContextScreenProps): JSX.Element {
   const [selectedHarnessId, setSelectedHarnessId] = useState(
     snapshot.harnesses[0]?.id ?? "",
@@ -32,7 +33,7 @@ export function ContextScreen({
 
   const activeHarnessId = selectedHarnessId || (snapshot.harnesses[0]?.id ?? "");
   const activeHarness = useMemo(
-    () => snapshot.harnesses.find((h) => h.id === activeHarnessId),
+    () => snapshot.harnesses.find((harness) => harness.id === activeHarnessId),
     [snapshot.harnesses, activeHarnessId],
   );
 
@@ -41,27 +42,30 @@ export function ContextScreen({
 
   const harnessOptions = useMemo<SegmentedOption<string>[]>(
     () =>
-      snapshot.harnesses.map((h) => ({
-        value: h.id,
-        label: h.displayName,
+      snapshot.harnesses.map((harness) => ({
+        value: harness.id,
+        label: harness.displayName,
       })),
     [snapshot.harnesses],
   );
 
-  const handleSwitchToManual = useCallback(
-    (entityId: string): void => {
+  const handleSwitchMode = useCallback(
+    (entityId: string, mode: VisibilityMode): void => {
       if (!activeHarness) {
         return;
       }
-      setPolicyMutation.mutate({
-        entityId,
-        harnessId: activeHarness.id,
-        scope: resolvePolicyScope(activeHarness, projectRoot),
-        projectRoot,
-        mode: VISIBILITY_MODES.MANUAL,
-      });
+      setPolicyMutation.mutate(
+        {
+          entityId,
+          harnessId: activeHarness.id,
+          scope: resolvePolicyScope(activeHarness, projectRoot),
+          projectRoot,
+          mode,
+        },
+        { onError: (error) => onError(error.message) },
+      );
     },
-    [activeHarness, projectRoot, setPolicyMutation],
+    [activeHarness, projectRoot, setPolicyMutation, onError],
   );
 
   return (
@@ -101,7 +105,8 @@ export function ContextScreen({
             />
             <DeadWeightColumn
               items={previewQuery.data.deadWeightItems}
-              onSwitchToManual={handleSwitchToManual}
+              activeHarness={activeHarness}
+              onSwitchMode={handleSwitchMode}
               isUpdating={setPolicyMutation.isPending}
             />
           </div>

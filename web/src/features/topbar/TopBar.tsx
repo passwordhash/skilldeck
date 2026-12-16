@@ -1,22 +1,16 @@
 import type { JSX } from "react";
 import { useMemo } from "react";
-import {
-  BookmarkPlus,
-  Moon,
-  RefreshCw,
-  Settings,
-  Sparkles,
-  Sun,
-} from "lucide-react";
-import type { CatalogSnapshot } from "../../api/types";
+import { Moon, RefreshCw, Settings, Sparkles, Sun } from "lucide-react";
+import type { CatalogSnapshot } from "@/api/types";
 import {
   GLOBAL_PROJECT_VALUE,
   THEME_MODES,
   WORKBENCH_TABS,
-} from "../../config/workbench.config";
-import type { ThemeMode, WorkbenchTab } from "../../config/workbench.config";
-import { SegmentedControl } from "../../shared/components/SegmentedControl";
-import type { SegmentedOption } from "../../shared/components/SegmentedControl";
+} from "@/config/workbench.config";
+import type { ThemeMode, WorkbenchTab } from "@/config/workbench.config";
+import { PresetControls } from "@/features/topbar/PresetControls";
+import { SegmentedControl } from "@/shared/components/SegmentedControl";
+import type { SegmentedOption } from "@/shared/components/SegmentedControl";
 
 interface TopBarProps {
   activeTab: WorkbenchTab;
@@ -25,6 +19,8 @@ interface TopBarProps {
   selectedProject: string;
   onProjectChange: (projectRoot: string) => void;
   onApplyProfile: (profileId: string) => void;
+  onDeleteProfile: (profileId: string) => void;
+  isProfileBusy: boolean;
   onOpenSaveProfile: () => void;
   onRescan: () => void;
   isScanning: boolean;
@@ -42,6 +38,8 @@ export function TopBar({
   selectedProject,
   onProjectChange,
   onApplyProfile,
+  onDeleteProfile,
+  isProfileBusy,
   onOpenSaveProfile,
   onRescan,
   isScanning,
@@ -84,46 +82,25 @@ export function TopBar({
         <select
           aria-label="Active project"
           value={selectedProject}
-          onChange={(e) => onProjectChange(e.target.value)}
-          className="min-h-9 rounded-md border border-border bg-surface px-2.5 text-xs text-foreground"
+          onChange={(event) => onProjectChange(event.target.value)}
+          className="min-h-9 rounded-md border border-border bg-surface px-2.5 text-xs text-foreground tabular-nums"
         >
           <option value={GLOBAL_PROJECT_VALUE}>Global Only</option>
-          {projects.map((p) => (
-            <option key={p.rootPath} value={p.rootPath}>
-              {p.name}
-              {p.deltaCount > 0 ? ` (${String(p.deltaCount)} Δ)` : ""}
+          {projects.map((project) => (
+            <option key={project.rootPath} value={project.rootPath}>
+              {project.name}
+              {project.deltaCount > 0 ? ` (${String(project.deltaCount)} Δ)` : ""}
             </option>
           ))}
         </select>
 
-        <select
-          aria-label="Apply profile preset"
-          defaultValue=""
-          onChange={(e) => {
-            if (e.target.value) {
-              onApplyProfile(e.target.value);
-              e.target.value = "";
-            }
-          }}
-          className="min-h-9 rounded-md border border-border bg-surface px-2.5 text-xs text-foreground"
-        >
-          <option value="">Apply Preset...</option>
-          {profiles.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-            </option>
-          ))}
-        </select>
-
-        <button
-          type="button"
-          onClick={onOpenSaveProfile}
-          aria-label="Save preset"
-          className="inline-flex min-h-9 items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 text-xs font-medium text-foreground hover:bg-surface-hover"
-        >
-          <BookmarkPlus className="h-3.5 w-3.5" />
-          <span className="hidden sm:inline">Save Preset</span>
-        </button>
+        <PresetControls
+          profiles={profiles}
+          onApplyProfile={onApplyProfile}
+          onDeleteProfile={onDeleteProfile}
+          onOpenSaveProfile={onOpenSaveProfile}
+          isBusy={isProfileBusy}
+        />
 
         <button
           type="button"
@@ -162,11 +139,7 @@ export function TopBar({
           aria-label="Toggle theme"
           className="inline-flex min-h-9 min-w-9 items-center justify-center rounded-md border border-border bg-surface text-foreground hover:bg-surface-hover"
         >
-          {theme === THEME_MODES.DARK ? (
-            <Sun className="h-4 w-4" />
-          ) : (
-            <Moon className="h-4 w-4" />
-          )}
+          {theme === THEME_MODES.DARK ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
         </button>
       </div>
     </header>

@@ -4,20 +4,21 @@ import {
   useBackupsQuery,
   useDoctorFixMutation,
   useRestoreBackupMutation,
-} from "../../api/queries";
-import type { CatalogSnapshot, DoctorIssue, FixAction } from "../../api/types";
+} from "@/api/queries";
+import type { CatalogSnapshot, DoctorIssue, FixAction } from "@/api/types";
 import {
   DOCTOR_GROUPS,
   DOCTOR_GROUP_LABELS,
   ISSUE_KIND_TO_GROUP,
-} from "../../config/labels.config";
-import type { DoctorGroupKey } from "../../config/labels.config";
-import { StatusState } from "../../shared/components/StatusState";
-import { BackupsJournal } from "./BackupsJournal";
-import { DoctorIssueCard } from "./DoctorIssueCard";
+} from "@/config/labels.config";
+import type { DoctorGroupKey } from "@/config/labels.config";
+import { BackupsJournal } from "@/features/doctor/BackupsJournal";
+import { DoctorIssueCard } from "@/features/doctor/DoctorIssueCard";
+import { StatusState } from "@/shared/components/StatusState";
 
 interface DoctorScreenProps {
   snapshot: CatalogSnapshot;
+  onError: (message: string) => void;
 }
 
 const GROUP_ORDER: DoctorGroupKey[] = [
@@ -27,7 +28,7 @@ const GROUP_ORDER: DoctorGroupKey[] = [
   DOCTOR_GROUPS.FILESYSTEM,
 ];
 
-export function DoctorScreen({ snapshot }: DoctorScreenProps): JSX.Element {
+export function DoctorScreen({ snapshot, onError }: DoctorScreenProps): JSX.Element {
   const backupsQuery = useBackupsQuery();
   const fixMutation = useDoctorFixMutation();
   const restoreMutation = useRestoreBackupMutation();
@@ -48,16 +49,21 @@ export function DoctorScreen({ snapshot }: DoctorScreenProps): JSX.Element {
 
   const handleApplyFix = useCallback(
     (issueId: string, action: FixAction): void => {
-      fixMutation.mutate({ issueId, action });
+      fixMutation.mutate(
+        { issueId, action },
+        { onError: (error) => onError(error.message) },
+      );
     },
-    [fixMutation],
+    [fixMutation, onError],
   );
 
   const handleRestore = useCallback(
     (backupId: string): void => {
-      restoreMutation.mutate(backupId);
+      restoreMutation.mutate(backupId, {
+        onError: (error) => onError(error.message),
+      });
     },
-    [restoreMutation],
+    [restoreMutation, onError],
   );
 
   const hasIssues = snapshot.doctorSummary.issues.length > 0;

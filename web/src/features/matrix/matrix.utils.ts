@@ -1,11 +1,20 @@
-import type { Entity, HarnessDescriptor } from "../../api/types";
+import type {
+  Entity,
+  HarnessDescriptor,
+  SetPolicyIn,
+  VisibilityMode,
+} from "@/api/types";
 import {
   ALL_FILTER_VALUE,
   MATRIX_KIND_FILTERS,
   VISIBILITY_MODES,
-} from "../../config/workbench.config";
-import type { MatrixKindFilter } from "../../config/workbench.config";
-import { resolveEffectiveMode } from "../../shared/lib/entity.utils";
+} from "@/config/workbench.config";
+import type { MatrixKindFilter } from "@/config/workbench.config";
+import {
+  getSupportedModes,
+  resolveEffectiveMode,
+  resolvePolicyScope,
+} from "@/shared/lib/entity.utils";
 
 export interface MatrixFilterParams {
   kindFilter: MatrixKindFilter;
@@ -41,8 +50,8 @@ export function filterMatrixEntities(
     }
     if (params.onlyUnusedAuto) {
       const isAutoAnywhere = harnesses.some(
-        (h) =>
-          resolveEffectiveMode(entity, h.id, params.projectRoot) ===
+        (harness) =>
+          resolveEffectiveMode(entity, harness.id, params.projectRoot) ===
           VISIBILITY_MODES.AUTO,
       );
       if (!isAutoAnywhere || entity.activations30d > 0) {
@@ -58,4 +67,25 @@ export function filterMatrixEntities(
     }
     return true;
   });
+}
+
+export function buildBulkPolicyItems(
+  selectedEntities: Entity[],
+  targetHarness: HarnessDescriptor | undefined,
+  projectRoot: string,
+  mode: VisibilityMode,
+): SetPolicyIn[] {
+  if (!targetHarness || selectedEntities.length === 0) {
+    return [];
+  }
+  const scope = resolvePolicyScope(targetHarness, projectRoot);
+  return selectedEntities
+    .filter((entity) => getSupportedModes(targetHarness, entity.kind).includes(mode))
+    .map((entity) => ({
+      entityId: entity.id,
+      harnessId: targetHarness.id,
+      scope,
+      projectRoot,
+      mode,
+    }));
 }
