@@ -13,8 +13,23 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/passwordhash/skilldeck/internal/catalog/domain"
 	"github.com/passwordhash/skilldeck/internal/catalog/models"
 )
+
+var skippedCustomizationSubdirs = map[string]struct{}{
+	"worktrees":         {},
+	"sessions":          {},
+	"archived_sessions": {},
+	"npm":               {},
+	"node_modules":      {},
+	"cache":             {},
+	"sqlite":            {},
+	"logs":              {},
+	"plugins":           {},
+	".git":              {},
+	"brain":             {},
+}
 
 type RepoResolution struct {
 	CheckoutRoot string
@@ -32,6 +47,11 @@ type WorktreeGroup struct {
 type WorktreeResolver struct {
 	mu    sync.RWMutex
 	cache map[string]RepoResolution
+}
+
+type trackedFileSnapshot struct {
+	sha256  string
+	content string
 }
 
 func NewWorktreeResolver() *WorktreeResolver {
@@ -66,95 +86,6 @@ func (r *WorktreeResolver) ResolveRepo(ctx context.Context, dir string) (RepoRes
 	r.cache[absDir] = resolution
 	r.mu.Unlock()
 	return resolution, nil
-}
-
-func resolveRepoUncached(ctx context.Context, absDir string) (RepoResolution, error) {
-	dotGitPath := filepath.Join(absDir, ".git")
-	info, err := os.Stat(dotGitPath)
-	if err == nil {
-		if info.IsDir() {
-			return RepoResolution{
-				CheckoutRoot: absDir,
-				GitCommonDir: canonicalizePath(dotGitPath),
-				IsWorktree:   false,
-			}, nil
-		}
-		commonDir, parseErr := resolveGitFileCommonDir(absDir, dotGitPath)
-		if parseErr == nil && commonDir != "" {
-			return RepoResolution{
-				CheckoutRoot: absDir,
-				GitCommonDir: canonicalizePath(commonDir),
-				IsWorktree:   true,
-			}, nil
-		}
-	}
-
-	commonDir, err := runGitRevParse(ctx, absDir, "--git-common-dir")
-	if err != nil {
-		return RepoResolution{}, fmt.Errorf("resolveRepoUncached: %w", err)
-	}
-	topLevel, err := runGitRevParse(ctx, absDir, "--show-toplevel")
-	if err != nil {
-		topLevel = absDir
-	}
-	if !filepath.IsAbs(commonDir) {
-		commonDir = filepath.Join(absDir, commonDir)
-	}
-	commonDir = canonicalizePath(commonDir)
-	topLevel = filepath.Clean(topLevel)
-
-	expectedPrimaryGit := canonicalizePath(filepath.Join(topLevel, ".git"))
-	isWorktree := commonDir != expectedPrimaryGit
-
-	return RepoResolution{
-		CheckoutRoot: topLevel,
-		GitCommonDir: commonDir,
-		IsWorktree:   isWorktree,
-	}, nil
-}
-
-func resolveGitFileCommonDir(absDir string, dotGitPath string) (string, error) {
-	raw, err := os.ReadFile(dotGitPath)
-	if err != nil {
-		return "", fmt.Errorf("resolveGitFileCommonDir: %w", err)
-	}
-	line := strings.TrimSpace(string(raw))
-	const prefix = "gitdir:"
-	if !strings.HasPrefix(line, prefix) {
-		return "", fmt.Errorf("resolveGitFileCommonDir: %w", models.ErrInvalidInput)
-	}
-	gitDir := strings.TrimSpace(strings.TrimPrefix(line, prefix))
-	if !filepath.IsAbs(gitDir) {
-		gitDir = filepath.Join(absDir, gitDir)
-	}
-	gitDir = filepath.Clean(gitDir)
-
-	commonDirFile := filepath.Join(gitDir, "commondir")
-	commonRaw, err := os.ReadFile(commonDirFile)
-	if err == nil {
-		relCommon := strings.TrimSpace(string(commonRaw))
-		if relCommon != "" {
-			if !filepath.IsAbs(relCommon) {
-				relCommon = filepath.Join(gitDir, relCommon)
-			}
-			return filepath.Clean(relCommon), nil
-		}
-	}
-
-	parentDir := filepath.Dir(gitDir)
-	if filepath.Base(parentDir) == "worktrees" {
-		return filepath.Clean(filepath.Dir(parentDir)), nil
-	}
-	return gitDir, nil
-}
-
-func runGitRevParse(ctx context.Context, dir string, flag string) (string, error) {
-	command := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", flag)
-	output, err := command.Output()
-	if err != nil {
-		return "", fmt.Errorf("runGitRevParse: %w", err)
-	}
-	return strings.TrimSpace(string(output)), nil
 }
 
 func (r *WorktreeResolver) GroupWorktrees(ctx context.Context, candidateDirs []string) ([]WorktreeGroup, error) {
@@ -217,31 +148,6 @@ func (r *WorktreeResolver) GroupWorktrees(ctx context.Context, candidateDirs []s
 	return groups, nil
 }
 
-func rankPrimaryCandidate(left RepoResolution, right RepoResolution) bool {
-	leftTech := isTechnicalWorktreePath(left.CheckoutRoot)
-	rightTech := isTechnicalWorktreePath(right.CheckoutRoot)
-	if leftTech != rightTech {
-		return !leftTech
-	}
-	if left.IsWorktree != right.IsWorktree {
-		return !left.IsWorktree
-	}
-	if len(left.CheckoutRoot) != len(right.CheckoutRoot) {
-		return len(left.CheckoutRoot) < len(right.CheckoutRoot)
-	}
-	return left.CheckoutRoot < right.CheckoutRoot
-}
-
-func isTechnicalWorktreePath(path string) bool {
-	slashed := filepath.ToSlash(path)
-	return strings.Contains(slashed, "/.codex/worktrees/") || strings.Contains(slashed, "/.t3/worktrees/")
-}
-
-type trackedFileSnapshot struct {
-	sha256  string
-	content string
-}
-
 func (r *WorktreeResolver) ComputeWorktreeDeltas(ctx context.Context, group WorktreeGroup) ([]models.WorktreeDelta, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("ComputeWorktreeDeltas: %w", err)
@@ -261,10 +167,13 @@ func (r *WorktreeResolver) ComputeWorktreeDeltas(ctx context.Context, group Work
 		}
 		worktreeFiles, walkErr := collectTrackedCustomizationFiles(ctx, worktreePath)
 		if walkErr != nil {
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("ComputeWorktreeDeltas: %w", walkErr)
+			}
 			continue
 		}
 		worktreeName := filepath.Base(worktreePath)
-		for relPath, wtFile := range worktreeFiles {
+		for relPath, worktreeFile := range worktreeFiles {
 			baseFile, exists := primaryFiles[relPath]
 			if !exists {
 				deltas = append(deltas, models.WorktreeDelta{
@@ -272,12 +181,12 @@ func (r *WorktreeResolver) ComputeWorktreeDeltas(ctx context.Context, group Work
 					WorktreePath:  worktreePath,
 					RelativePath:  relPath,
 					Status:        models.WorktreeDeltaAdded,
-					ContentSHA256: wtFile.sha256,
-					UnifiedDiff:   buildUnifiedDiff(relPath, "", wtFile.content),
+					ContentSHA256: worktreeFile.sha256,
+					UnifiedDiff:   domain.UnifiedLineDiff("a/"+relPath, "", "b/"+relPath, worktreeFile.content),
 				})
 				continue
 			}
-			if baseFile.sha256 == wtFile.sha256 {
+			if baseFile.sha256 == worktreeFile.sha256 {
 				continue
 			}
 			deltas = append(deltas, models.WorktreeDelta{
@@ -285,8 +194,8 @@ func (r *WorktreeResolver) ComputeWorktreeDeltas(ctx context.Context, group Work
 				WorktreePath:  worktreePath,
 				RelativePath:  relPath,
 				Status:        models.WorktreeDeltaModified,
-				ContentSHA256: wtFile.sha256,
-				UnifiedDiff:   buildUnifiedDiff(relPath, baseFile.content, wtFile.content),
+				ContentSHA256: worktreeFile.sha256,
+				UnifiedDiff:   domain.UnifiedLineDiff("a/"+relPath, baseFile.content, "b/"+relPath, worktreeFile.content),
 			})
 		}
 	}
@@ -298,6 +207,117 @@ func (r *WorktreeResolver) ComputeWorktreeDeltas(ctx context.Context, group Work
 		return deltas[i].RelativePath < deltas[j].RelativePath
 	})
 	return deltas, nil
+}
+
+func resolveRepoUncached(ctx context.Context, absDir string) (RepoResolution, error) {
+	dotGitPath := filepath.Join(absDir, ".git")
+	info, err := os.Stat(dotGitPath)
+	if err == nil {
+		if info.IsDir() {
+			return RepoResolution{
+				CheckoutRoot: absDir,
+				GitCommonDir: canonicalizePath(dotGitPath),
+				IsWorktree:   false,
+			}, nil
+		}
+		commonDir, parseErr := resolveGitFileCommonDir(absDir, dotGitPath)
+		if parseErr == nil && commonDir != "" {
+			return RepoResolution{
+				CheckoutRoot: absDir,
+				GitCommonDir: canonicalizePath(commonDir),
+				IsWorktree:   true,
+			}, nil
+		}
+	}
+
+	commonDir, err := runGitRevParse(ctx, absDir, "--git-common-dir")
+	if err != nil {
+		return RepoResolution{}, fmt.Errorf("resolveRepoUncached: %w", err)
+	}
+	topLevel, err := runGitRevParse(ctx, absDir, "--show-toplevel")
+	if err != nil {
+		topLevel = absDir
+	}
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(absDir, commonDir)
+	}
+	commonDir = canonicalizePath(commonDir)
+	topLevel = filepath.Clean(topLevel)
+
+	expectedPrimaryGit := canonicalizePath(filepath.Join(topLevel, ".git"))
+	isWorktree := commonDir != expectedPrimaryGit
+
+	return RepoResolution{
+		CheckoutRoot: topLevel,
+		GitCommonDir: commonDir,
+		IsWorktree:   isWorktree,
+	}, nil
+}
+
+func resolveGitFileCommonDir(absDir string, dotGitPath string) (string, error) {
+	raw, err := os.ReadFile(dotGitPath)
+	if err != nil {
+		return "", fmt.Errorf("resolveGitFileCommonDir: %w", err)
+	}
+	firstLine, _, _ := strings.Cut(string(raw), "\n")
+	line := strings.TrimSpace(firstLine)
+	const prefix = "gitdir:"
+	if !strings.HasPrefix(line, prefix) {
+		return "", fmt.Errorf("resolveGitFileCommonDir: %w", models.ErrInvalidInput)
+	}
+	gitDir := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(absDir, gitDir)
+	}
+	gitDir = filepath.Clean(gitDir)
+
+	commonDirFile := filepath.Join(gitDir, "commondir")
+	commonRaw, err := os.ReadFile(commonDirFile)
+	if err == nil {
+		commonFirstLine, _, _ := strings.Cut(string(commonRaw), "\n")
+		relCommon := strings.TrimSpace(commonFirstLine)
+		if relCommon != "" {
+			if !filepath.IsAbs(relCommon) {
+				relCommon = filepath.Join(gitDir, relCommon)
+			}
+			return filepath.Clean(relCommon), nil
+		}
+	}
+
+	parentDir := filepath.Dir(gitDir)
+	if filepath.Base(parentDir) == "worktrees" {
+		return filepath.Clean(filepath.Dir(parentDir)), nil
+	}
+	return gitDir, nil
+}
+
+func runGitRevParse(ctx context.Context, dir string, flag string) (string, error) {
+	command := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", flag)
+	output, err := command.Output()
+	if err != nil {
+		return "", fmt.Errorf("runGitRevParse: %w", err)
+	}
+	return strings.TrimSpace(string(output)), nil
+}
+
+func rankPrimaryCandidate(left RepoResolution, right RepoResolution) bool {
+	leftTech := isTechnicalWorktreePath(left.CheckoutRoot)
+	rightTech := isTechnicalWorktreePath(right.CheckoutRoot)
+	if leftTech != rightTech {
+		return !leftTech
+	}
+	if left.IsWorktree != right.IsWorktree {
+		return !left.IsWorktree
+	}
+	if len(left.CheckoutRoot) != len(right.CheckoutRoot) {
+		return len(left.CheckoutRoot) < len(right.CheckoutRoot)
+	}
+	return left.CheckoutRoot < right.CheckoutRoot
+}
+
+func isTechnicalWorktreePath(path string) bool {
+	slashed := filepath.ToSlash(path)
+	return strings.Contains(slashed, "/.codex/worktrees/") || strings.Contains(slashed, "/.t3/worktrees/")
 }
 
 func collectTrackedCustomizationFiles(ctx context.Context, root string) (map[string]trackedFileSnapshot, error) {
@@ -326,18 +346,30 @@ func collectTrackedCustomizationFiles(ctx context.Context, root string) (map[str
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
-			if walkItemErr != nil || entry.IsDir() {
+			if walkItemErr != nil {
+				return nil
+			}
+			if entry.IsDir() {
+				if path != baseDir {
+					if _, shouldSkip := skippedCustomizationSubdirs[entry.Name()]; shouldSkip {
+						return filepath.SkipDir
+					}
+				}
 				return nil
 			}
 			relPath, relErr := filepath.Rel(root, path)
 			if relErr != nil {
 				return nil
 			}
+			slashedRel := filepath.ToSlash(relPath)
+			if !isTrackedCustomizationPath(slashedRel) {
+				return nil
+			}
 			snapshot, readErr := readTrackedFile(path)
 			if readErr != nil {
 				return nil
 			}
-			result[filepath.ToSlash(relPath)] = snapshot
+			result[slashedRel] = snapshot
 			return nil
 		})
 		if walkErr != nil {
@@ -345,6 +377,30 @@ func collectTrackedCustomizationFiles(ctx context.Context, root string) (map[str
 		}
 	}
 	return result, nil
+}
+
+func isTrackedCustomizationPath(slashedRel string) bool {
+	switch slashedRel {
+	case "AGENTS.md", "GEMINI.md", "CLAUDE.md", ".pi/APPEND_SYSTEM.md":
+		return true
+	}
+	trackedPrefixes := []string{
+		".agents/skills/",
+		".agents/commands/",
+		".agents/rules/",
+		".agents/workflows/",
+		".pi/skills/",
+		".pi/prompts/",
+		".pi/agents/",
+		".codex/skills/",
+		".codex/agents/",
+	}
+	for _, prefix := range trackedPrefixes {
+		if strings.HasPrefix(slashedRel, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func readTrackedFile(path string) (trackedFileSnapshot, error) {
@@ -359,50 +415,10 @@ func readTrackedFile(path string) (trackedFileSnapshot, error) {
 	}, nil
 }
 
-func buildUnifiedDiff(relPath string, oldText string, newText string) string {
-	oldLines := splitLines(oldText)
-	newLines := splitLines(newText)
-
-	var builder strings.Builder
-	fmt.Fprintf(&builder, "--- a/%s\n", relPath)
-	fmt.Fprintf(&builder, "+++ b/%s\n", relPath)
-	fmt.Fprintf(&builder, "@@ -1,%d +1,%d @@\n", len(oldLines), len(newLines))
-
-	maxLen := len(oldLines)
-	if len(newLines) > maxLen {
-		maxLen = len(newLines)
-	}
-	for index := 0; index < maxLen; index++ {
-		hasOld := index < len(oldLines)
-		hasNew := index < len(newLines)
-		switch {
-		case hasOld && hasNew && oldLines[index] == newLines[index]:
-			builder.WriteString(" " + oldLines[index] + "\n")
-		case hasOld && hasNew:
-			builder.WriteString("-" + oldLines[index] + "\n")
-			builder.WriteString("+" + newLines[index] + "\n")
-		case hasOld:
-			builder.WriteString("-" + oldLines[index] + "\n")
-		default:
-			builder.WriteString("+" + newLines[index] + "\n")
-		}
-	}
-	return builder.String()
-}
-
 func canonicalizePath(path string) string {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err == nil {
 		return filepath.Clean(resolved)
 	}
 	return filepath.Clean(path)
-}
-
-func splitLines(text string) []string {
-	if text == "" {
-		return nil
-	}
-	normalized := strings.ReplaceAll(text, "\r\n", "\n")
-	normalized = strings.TrimSuffix(normalized, "\n")
-	return strings.Split(normalized, "\n")
 }

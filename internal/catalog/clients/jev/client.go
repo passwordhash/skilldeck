@@ -11,8 +11,9 @@ import (
 	"net/http"
 	"sort"
 	"strings"
-	"sync"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/passwordhash/skilldeck/internal/catalog/models"
 )
@@ -48,17 +49,6 @@ type Client struct {
 	httpClient *http.Client
 }
 
-func NewClient(httpClient *http.Client) *Client {
-	if httpClient == nil {
-		httpClient = &http.Client{
-			Timeout: defaultHTTPTimeoutSeconds * time.Second,
-		}
-	}
-	return &Client{
-		httpClient: httpClient,
-	}
-}
-
 type decisionAnswer struct {
 	noul          float64
 	choice        string
@@ -70,6 +60,29 @@ type decisionResponse struct {
 	inputTokens int
 	costUSD     float64
 	rawJSON     string
+}
+
+type collisionPair struct {
+	key     string
+	entityA models.Entity
+	entityB models.Entity
+	score   int
+}
+
+type scoredCandidate struct {
+	entity models.Entity
+	score  int
+}
+
+func NewClient(httpClient *http.Client) *Client {
+	if httpClient == nil {
+		httpClient = &http.Client{
+			Timeout: defaultHTTPTimeoutSeconds * time.Second,
+		}
+	}
+	return &Client{
+		httpClient: httpClient,
+	}
 }
 
 func (c *Client) AnalyzeEntity(
@@ -98,8 +111,8 @@ func (c *Client) AnalyzeEntity(
 		},
 	}
 
-	for _, candidate := range selectedCandidates {
-		key := sanitizeQuestionKey(candidate.CanonicalName)
+	for index, candidate := range selectedCandidates {
+		key := fmt.Sprintf("c%d_%s", index, sanitizeQuestionKey(candidate.CanonicalName))
 		candidateByKey[key] = candidate
 		candidateStateList = append(candidateStateList, map[string]any{
 			"key":         key,
@@ -135,23 +148,23 @@ func (c *Client) AnalyzeEntity(
 	if answer, ok := pass1.answers["domain_tag"]; ok && answer.choice != "" {
 		domainTag = answer.choice
 	}
-	manualProb := 0.0
+	manualProbability := 0.0
 	if answer, ok := pass1.answers["recommend_manual"]; ok {
-		manualProb = answer.noul
+		manualProbability = answer.noul
 	}
 
 	edges := make([]models.GraphEdge, 0)
 	groundingKeys := make([]string, 0)
 	edgeIndexByKey := make(map[string]int)
 
-	for _, candidate := range selectedCandidates {
-		key := sanitizeQuestionKey(candidate.CanonicalName)
+	for index, candidate := range selectedCandidates {
+		key := fmt.Sprintf("c%d_%s", index, sanitizeQuestionKey(candidate.CanonicalName))
 		answer, ok := pass1.answers["rel__"+key]
 		if !ok || answer.choice == "" || answer.choice == "none" {
 			continue
 		}
-		probNone := answer.probabilities["none"]
-		confidence := 1.0 - probNone
+		probabilityNone := answer.probabilities["none"]
+		confidence := 1.0 - probabilityNone
 		if len(answer.probabilities) == 0 {
 			confidence = 1.0
 		}
@@ -236,7 +249,7 @@ func (c *Client) AnalyzeEntity(
 		ContentSHA256:       input.Entity.ContentSHA256,
 		CatalogHash:         ComputeCatalogHash(catalogEntities),
 		DomainTag:           domainTag,
-		ManualRecommendProb: manualProb,
+		ManualRecommendProb: manualProbability,
 		Edges:               edges,
 		InputTokens:         totalInputTokens,
 		CostUSD:             totalCostUSD,
@@ -253,65 +266,37 @@ func (c *Client) AnalyzeEntitiesBatch(
 		return nil, nil
 	}
 	results := make([]EntityAnalysisResult, len(inputs))
-	batchCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	semaphore := make(chan struct{}, defaultBatchConcurrency)
-	var waitGroup sync.WaitGroup
-	var errMu sync.Mutex
-	var firstErr error
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(defaultBatchConcurrency)
 
 	for index, input := range inputs {
-		itemIndex := index
-		itemInput := input
-		waitGroup.Add(1)
-		go func() {
-			defer waitGroup.Done()
-			select {
-			case semaphore <- struct{}{}:
-				defer func() { <-semaphore }()
-			case <-batchCtx.Done():
-				return
-			}
-			result, err := c.AnalyzeEntity(batchCtx, config, itemInput)
+		group.Go(func() error {
+			result, err := c.AnalyzeEntity(groupCtx, config, input)
 			if err != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-					cancel()
-				}
-				errMu.Unlock()
-				return
+				return err
 			}
-			results[itemIndex] = result
-		}()
+			results[index] = result
+			return nil
+		})
 	}
-	waitGroup.Wait()
-	if firstErr != nil {
-		return nil, fmt.Errorf("AnalyzeEntitiesBatch: %w", firstErr)
+	if err := group.Wait(); err != nil {
+		return nil, fmt.Errorf("AnalyzeEntitiesBatch: %w", err)
 	}
 	return results, nil
-}
-
-type collisionPair struct {
-	key     string
-	entityA models.Entity
-	entityB models.Entity
-	score   int
 }
 
 func (c *Client) AnalyzeCollisions(
 	ctx context.Context,
 	config models.JevConfig,
 	autoSkills []models.Entity,
-) ([]models.JevCollisionRecord, int, float64, error) {
+) (CollisionAnalysisResult, error) {
 	resolvedConfig := applyConfigDefaults(config)
 	if strings.TrimSpace(resolvedConfig.APIKey) == "" {
-		return nil, 0, 0, fmt.Errorf("AnalyzeCollisions: %w", models.ErrJevNotConfigured)
+		return CollisionAnalysisResult{}, fmt.Errorf("AnalyzeCollisions: %w", models.ErrJevNotConfigured)
 	}
 	pairs := selectCollisionPairs(autoSkills, maxCollisionPairs)
 	if len(pairs) == 0 {
-		return nil, 0, 0, nil
+		return CollisionAnalysisResult{}, nil
 	}
 
 	skillsPayload := make([]map[string]any, 0, len(autoSkills))
@@ -325,9 +310,14 @@ func (c *Client) AnalyzeCollisions(
 	}
 
 	questions := make(map[string]any, len(pairs))
-	for _, pair := range pairs {
-		qKey := fmt.Sprintf("overlap__%s__%s", sanitizeQuestionKey(pair.entityA.CanonicalName), sanitizeQuestionKey(pair.entityB.CanonicalName))
-		questions[qKey] = map[string]any{
+	for index, pair := range pairs {
+		questionKey := fmt.Sprintf(
+			"overlap__p%d_%s__%s",
+			index,
+			sanitizeQuestionKey(pair.entityA.CanonicalName),
+			sanitizeQuestionKey(pair.entityB.CanonicalName),
+		)
+		questions[questionKey] = map[string]any{
 			"type":         "noul",
 			"instructions": fmt.Sprintf("Probability that auto-invoked skills %s and %s have overlapping triggers that cause collision.", pair.entityA.CanonicalName, pair.entityB.CanonicalName),
 		}
@@ -339,14 +329,19 @@ func (c *Client) AnalyzeCollisions(
 
 	response, err := c.postDecisions(ctx, resolvedConfig, state, questions)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("AnalyzeCollisions: %w", err)
+		return CollisionAnalysisResult{}, fmt.Errorf("AnalyzeCollisions: %w", err)
 	}
 
 	now := time.Now().UTC()
 	collisions := make([]models.JevCollisionRecord, 0)
-	for _, pair := range pairs {
-		qKey := fmt.Sprintf("overlap__%s__%s", sanitizeQuestionKey(pair.entityA.CanonicalName), sanitizeQuestionKey(pair.entityB.CanonicalName))
-		answer, ok := response.answers[qKey]
+	for index, pair := range pairs {
+		questionKey := fmt.Sprintf(
+			"overlap__p%d_%s__%s",
+			index,
+			sanitizeQuestionKey(pair.entityA.CanonicalName),
+			sanitizeQuestionKey(pair.entityB.CanonicalName),
+		)
+		answer, ok := response.answers[questionKey]
 		if !ok || answer.noul < collisionThreshold {
 			continue
 		}
@@ -365,7 +360,11 @@ func (c *Client) AnalyzeCollisions(
 		}
 		return collisions[i].PairKey < collisions[j].PairKey
 	})
-	return collisions, response.inputTokens, response.costUSD, nil
+	return CollisionAnalysisResult{
+		Records:     collisions,
+		InputTokens: response.inputTokens,
+		CostUSD:     response.costUSD,
+	}, nil
 }
 
 func (c *Client) postDecisions(
@@ -432,16 +431,16 @@ func parseDecisionResponseBody(rawBody []byte) (decisionResponse, error) {
 		answer := decisionAnswer{
 			probabilities: make(map[string]float64),
 		}
-		if noulVal, hasNoul := valueMap["noul"].(float64); hasNoul {
-			answer.noul = noulVal
+		if noulValue, hasNoul := valueMap["noul"].(float64); hasNoul {
+			answer.noul = noulValue
 		}
-		if choiceVal, hasChoice := valueMap["choice"].(string); hasChoice {
-			answer.choice = choiceVal
+		if choiceValue, hasChoice := valueMap["choice"].(string); hasChoice {
+			answer.choice = choiceValue
 		}
-		if probsMap, hasProbs := valueMap["probabilities"].(map[string]any); hasProbs {
-			for probKey, probRaw := range probsMap {
-				if probNum, isNum := probRaw.(float64); isNum {
-					answer.probabilities[probKey] = probNum
+		if probabilitiesMap, hasProbabilities := valueMap["probabilities"].(map[string]any); hasProbabilities {
+			for probabilityKey, probabilityRaw := range probabilitiesMap {
+				if probabilityValue, isNumber := probabilityRaw.(float64); isNumber {
+					answer.probabilities[probabilityKey] = probabilityValue
 				}
 			}
 		}
@@ -451,10 +450,10 @@ func parseDecisionResponseBody(rawBody []byte) (decisionResponse, error) {
 	inputTokens := 0
 	costUSD := 0.0
 	if usageMap, hasUsage := root["usage"].(map[string]any); hasUsage {
-		if tokens, isNum := usageMap["input_tokens"].(float64); isNum {
+		if tokens, isNumber := usageMap["input_tokens"].(float64); isNumber {
 			inputTokens = int(tokens)
 		}
-		if cost, isNum := usageMap["cost"].(float64); isNum {
+		if cost, isNumber := usageMap["cost"].(float64); isNumber {
 			costUSD = cost
 		}
 	}
@@ -489,10 +488,6 @@ func selectBestCandidates(source models.Entity, candidates []models.Entity, limi
 		}
 	}
 
-	type scoredCandidate struct {
-		entity models.Entity
-		score  int
-	}
 	scored := make([]scoredCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
 		if candidate.ID == source.ID || candidate.CanonicalName == source.CanonicalName {
@@ -502,8 +497,8 @@ func selectBestCandidates(source models.Entity, candidates []models.Entity, limi
 		if candidate.Kind == models.EntityKindAgent {
 			score += 3
 		}
-		candTokens := tokenizeText(candidate.CanonicalName + " " + candidate.Description)
-		for token := range candTokens {
+		candidateTokens := tokenizeText(candidate.CanonicalName + " " + candidate.Description)
+		for token := range candidateTokens {
 			if _, exists := sourceTokens[token]; exists {
 				score += 2
 			}

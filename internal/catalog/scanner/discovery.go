@@ -12,11 +12,21 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BurntSushi/toml"
+	"gopkg.in/yaml.v3"
+
+	"github.com/passwordhash/skilldeck/internal/catalog/domain"
 	"github.com/passwordhash/skilldeck/internal/catalog/harnesses"
 	"github.com/passwordhash/skilldeck/internal/catalog/models"
 )
 
-type DocumentParserFunc func(kind models.EntityKind, raw string) (models.FrontmatterMeta, string, []models.MarkdownBlock, error)
+type DocumentParseOutput struct {
+	Frontmatter models.FrontmatterMeta
+	Body        string
+	Blocks      []models.MarkdownBlock
+}
+
+type DocumentParserFunc func(kind models.EntityKind, raw string) (DocumentParseOutput, error)
 
 type ScanOptions struct {
 	HomeDir        string
@@ -39,14 +49,6 @@ type Scanner struct {
 	options  ScanOptions
 }
 
-func NewScanner(registry *harnesses.Registry, options ScanOptions) *Scanner {
-	return &Scanner{
-		registry: registry,
-		resolver: NewWorktreeResolver(),
-		options:  options,
-	}
-}
-
 type scanAccumulator struct {
 	homeDir       string
 	parser        DocumentParserFunc
@@ -57,6 +59,44 @@ type scanAccumulator struct {
 	seenIssueKeys map[string]struct{}
 	projectDeltas map[string][]models.WorktreeDelta
 	projects      []models.ProjectSummary
+}
+
+type skillDirScanParams struct {
+	dirPath     string
+	harnessID   models.HarnessID
+	scope       models.PolicyScope
+	projectRoot string
+}
+
+type markdownDirScanParams struct {
+	dirPath     string
+	kind        models.EntityKind
+	harnessID   models.HarnessID
+	scope       models.PolicyScope
+	projectRoot string
+}
+
+type mountBuildParams struct {
+	mountPath   string
+	slug        string
+	kind        models.EntityKind
+	harnessID   models.HarnessID
+	scope       models.PolicyScope
+	projectRoot string
+	dirSymlink  bool
+}
+
+type resolvedEntitiesResult struct {
+	entities []models.Entity
+	mounts   []models.MountInstance
+}
+
+func NewScanner(registry *harnesses.Registry, options ScanOptions) *Scanner {
+	return &Scanner{
+		registry: registry,
+		resolver: NewWorktreeResolver(),
+		options:  options,
+	}
 }
 
 func (s *Scanner) Scan(ctx context.Context) (ScanResult, error) {
@@ -79,7 +119,7 @@ func (s *Scanner) Scan(ctx context.Context) (ScanResult, error) {
 		parser = parseDocumentFallback
 	}
 
-	acc := &scanAccumulator{
+	accumulator := &scanAccumulator{
 		homeDir:       homeDir,
 		parser:        parser,
 		sources:       make(map[string]models.SourceRoot),
@@ -88,106 +128,106 @@ func (s *Scanner) Scan(ctx context.Context) (ScanResult, error) {
 		projectDeltas: make(map[string][]models.WorktreeDelta),
 	}
 
-	s.discoverGlobalSources(ctx, acc)
-	if err := s.discoverProjects(ctx, acc); err != nil {
+	s.discoverGlobalSources(ctx, accumulator)
+	if err := s.discoverProjects(ctx, accumulator); err != nil {
 		return ScanResult{}, fmt.Errorf("Scan: %w", err)
 	}
 
-	entities, allMounts := buildEntitiesAndResolve(acc)
+	resolved := buildEntitiesAndResolve(accumulator)
 
 	projectEntityCounts := make(map[string]int)
-	for _, entity := range entities {
+	for _, entity := range resolved.entities {
 		if entity.ProjectRoot != "" {
 			projectEntityCounts[entity.ProjectRoot]++
 		}
 	}
-	for index := range acc.projects {
-		acc.projects[index].EntityCount = projectEntityCounts[acc.projects[index].RootPath]
+	for index := range accumulator.projects {
+		accumulator.projects[index].EntityCount = projectEntityCounts[accumulator.projects[index].RootPath]
 	}
 
-	sources := make([]models.SourceRoot, 0, len(acc.sources))
-	for _, source := range acc.sources {
+	sources := make([]models.SourceRoot, 0, len(accumulator.sources))
+	for _, source := range accumulator.sources {
 		sources = append(sources, source)
 	}
 	sort.SliceStable(sources, func(i int, j int) bool {
 		return sources[i].ID < sources[j].ID
 	})
 
-	sort.SliceStable(acc.anomalies, func(i int, j int) bool {
-		if acc.anomalies[i].Kind != acc.anomalies[j].Kind {
-			return acc.anomalies[i].Kind < acc.anomalies[j].Kind
+	sort.SliceStable(accumulator.anomalies, func(i int, j int) bool {
+		if accumulator.anomalies[i].Kind != accumulator.anomalies[j].Kind {
+			return accumulator.anomalies[i].Kind < accumulator.anomalies[j].Kind
 		}
-		return acc.anomalies[i].TargetPath < acc.anomalies[j].TargetPath
+		return accumulator.anomalies[i].TargetPath < accumulator.anomalies[j].TargetPath
 	})
 
 	return ScanResult{
 		Sources:   sources,
-		Projects:  acc.projects,
-		Entities:  entities,
-		Mounts:    allMounts,
-		Anomalies: acc.anomalies,
+		Projects:  accumulator.projects,
+		Entities:  resolved.entities,
+		Mounts:    resolved.mounts,
+		Anomalies: accumulator.anomalies,
 	}, nil
 }
 
-func (s *Scanner) discoverGlobalSources(ctx context.Context, acc *scanAccumulator) {
-	sharedSkillsDir := filepath.Join(acc.homeDir, ".agents", "skills")
+func (s *Scanner) discoverGlobalSources(ctx context.Context, accumulator *scanAccumulator) {
+	sharedSkillsDir := filepath.Join(accumulator.homeDir, ".agents", "skills")
 	if dirExists(sharedSkillsDir) {
-		acc.registerSource(models.SourceRoot{
+		accumulator.registerSource(models.SourceRoot{
 			ID:       "source:shared-global",
 			Kind:     models.SourceKindSharedGlobal,
 			RootPath: sharedSkillsDir,
 			Label:    "~/.agents/skills",
 			Enabled:  true,
 		})
-		acc.scanSkillsDirectory(skillDirScanParams{
+		accumulator.scanSkillsDirectory(skillDirScanParams{
 			dirPath: sharedSkillsDir,
 			scope:   models.PolicyScopeGlobal,
 		})
 	}
 
-	engStandardsBase := filepath.Join(acc.homeDir, "work", "engineering-standards", "agents")
+	engStandardsBase := filepath.Join(accumulator.homeDir, "work", "engineering-standards", "agents")
 	if dirExists(engStandardsBase) {
-		acc.registerSource(models.SourceRoot{
+		accumulator.registerSource(models.SourceRoot{
 			ID:       "source:engineering-standards",
 			Kind:     models.SourceKindGitRepo,
-			RootPath: filepath.Join(acc.homeDir, "work", "engineering-standards"),
+			RootPath: filepath.Join(accumulator.homeDir, "work", "engineering-standards"),
 			Label:    "engineering-standards",
 			Enabled:  true,
 		})
-		acc.scanSkillsDirectory(skillDirScanParams{
+		accumulator.scanSkillsDirectory(skillDirScanParams{
 			dirPath: filepath.Join(engStandardsBase, "skills"),
 			scope:   models.PolicyScopeGlobal,
 		})
-		acc.scanMarkdownDirectory(markdownDirScanParams{
+		accumulator.scanMarkdownDirectory(markdownDirScanParams{
 			dirPath: filepath.Join(engStandardsBase, "prompts"),
 			kind:    models.EntityKindPrompt,
 			scope:   models.PolicyScopeGlobal,
 		})
-		acc.scanMarkdownDirectory(markdownDirScanParams{
+		accumulator.scanMarkdownDirectory(markdownDirScanParams{
 			dirPath: filepath.Join(engStandardsBase, "agents"),
 			kind:    models.EntityKindAgent,
 			scope:   models.PolicyScopeGlobal,
 		})
 	}
 
-	dotfilesDir := filepath.Join(acc.homeDir, "dotfiles")
+	dotfilesDir := filepath.Join(accumulator.homeDir, "dotfiles")
 	if dirExists(dotfilesDir) {
-		acc.registerSource(models.SourceRoot{
+		accumulator.registerSource(models.SourceRoot{
 			ID:       "source:dotfiles",
 			Kind:     models.SourceKindGitRepo,
 			RootPath: dotfilesDir,
 			Label:    "dotfiles",
 			Enabled:  true,
 		})
-		acc.scanDotfilesHarness(filepath.Join(dotfilesDir, "codex"), models.HarnessCodex)
-		acc.scanDotfilesHarness(filepath.Join(dotfilesDir, "pi"), models.HarnessPi)
+		accumulator.scanDotfilesHarness(filepath.Join(dotfilesDir, "codex"), models.HarnessCodex)
+		accumulator.scanDotfilesHarness(filepath.Join(dotfilesDir, "pi"), models.HarnessPi)
 	}
 
 	for _, extraRoot := range s.options.ExtraRoots {
 		if !dirExists(extraRoot) {
 			continue
 		}
-		acc.scanSkillsDirectory(skillDirScanParams{
+		accumulator.scanSkillsDirectory(skillDirScanParams{
 			dirPath: filepath.Join(extraRoot, "skills"),
 			scope:   models.PolicyScopeGlobal,
 		})
@@ -199,7 +239,7 @@ func (s *Scanner) discoverGlobalSources(ctx context.Context, acc *scanAccumulato
 	for _, adapter := range s.registry.List() {
 		descriptor := adapter.Descriptor()
 		if descriptor.GlobalRoot != "" {
-			acc.registerSource(models.SourceRoot{
+			accumulator.registerSource(models.SourceRoot{
 				ID:       "source:harness-" + string(descriptor.ID),
 				Kind:     models.SourceKindHarnessGlobal,
 				RootPath: descriptor.GlobalRoot,
@@ -212,38 +252,15 @@ func (s *Scanner) discoverGlobalSources(ctx context.Context, acc *scanAccumulato
 			continue
 		}
 		for _, mount := range adapterMounts {
-			acc.addMount(mount)
+			accumulator.addMount(mount)
 		}
 	}
 }
 
-func (acc *scanAccumulator) scanDotfilesHarness(root string, harnessID models.HarnessID) {
-	if !dirExists(root) {
-		return
-	}
-	acc.scanSkillsDirectory(skillDirScanParams{
-		dirPath:   filepath.Join(root, "skills"),
-		harnessID: harnessID,
-		scope:     models.PolicyScopeGlobal,
-	})
-	acc.scanMarkdownDirectory(markdownDirScanParams{
-		dirPath:   filepath.Join(root, "prompts"),
-		kind:      models.EntityKindPrompt,
-		harnessID: harnessID,
-		scope:     models.PolicyScopeGlobal,
-	})
-	acc.scanMarkdownDirectory(markdownDirScanParams{
-		dirPath:   filepath.Join(root, "agents"),
-		kind:      models.EntityKindAgent,
-		harnessID: harnessID,
-		scope:     models.PolicyScopeGlobal,
-	})
-}
-
-func (s *Scanner) discoverProjects(ctx context.Context, acc *scanAccumulator) error {
+func (s *Scanner) discoverProjects(ctx context.Context, accumulator *scanAccumulator) error {
 	workRoots := s.options.WorkRoots
 	if len(workRoots) == 0 {
-		workRoots = []string{filepath.Join(acc.homeDir, "work")}
+		workRoots = []string{filepath.Join(accumulator.homeDir, "work")}
 	}
 
 	candidateDirs := make([]string, 0)
@@ -267,7 +284,7 @@ func (s *Scanner) discoverProjects(ctx context.Context, acc *scanAccumulator) er
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("discoverProjects: %w", err)
 		}
-		acc.registerSource(models.SourceRoot{
+		accumulator.registerSource(models.SourceRoot{
 			ID:           "source:project-" + shortHash(group.PrimaryRoot),
 			Kind:         models.SourceKindProject,
 			RootPath:     group.PrimaryRoot,
@@ -276,14 +293,17 @@ func (s *Scanner) discoverProjects(ctx context.Context, acc *scanAccumulator) er
 			Enabled:      true,
 		})
 
-		s.scanProjectRoot(ctx, acc, group.PrimaryRoot)
+		s.scanProjectRoot(ctx, accumulator, group.PrimaryRoot)
 
 		deltas, deltaErr := s.resolver.ComputeWorktreeDeltas(ctx, group)
-		if deltaErr == nil && len(deltas) > 0 {
-			acc.projectDeltas[group.PrimaryRoot] = deltas
+		if deltaErr != nil {
+			return fmt.Errorf("discoverProjects: %w", deltaErr)
+		}
+		if len(deltas) > 0 {
+			accumulator.projectDeltas[group.PrimaryRoot] = deltas
 		}
 
-		acc.projects = append(acc.projects, models.ProjectSummary{
+		accumulator.projects = append(accumulator.projects, models.ProjectSummary{
 			RootPath:      group.PrimaryRoot,
 			Name:          group.Name,
 			GitCommonDir:  group.GitCommonDir,
@@ -294,7 +314,7 @@ func (s *Scanner) discoverProjects(ctx context.Context, acc *scanAccumulator) er
 	return nil
 }
 
-func (s *Scanner) scanProjectRoot(ctx context.Context, acc *scanAccumulator, projectRoot string) {
+func (s *Scanner) scanProjectRoot(ctx context.Context, accumulator *scanAccumulator, projectRoot string) {
 	if s.registry != nil {
 		for _, adapter := range s.registry.List() {
 			adapterMounts, err := adapter.DiscoverProject(ctx, projectRoot)
@@ -302,36 +322,36 @@ func (s *Scanner) scanProjectRoot(ctx context.Context, acc *scanAccumulator, pro
 				continue
 			}
 			for _, mount := range adapterMounts {
-				acc.addMount(mount)
+				accumulator.addMount(mount)
 			}
 		}
 	}
 
-	acc.scanSkillsDirectory(skillDirScanParams{
+	accumulator.scanSkillsDirectory(skillDirScanParams{
 		dirPath:     filepath.Join(projectRoot, ".agents", "skills"),
 		scope:       models.PolicyScopeProject,
 		projectRoot: projectRoot,
 	})
-	acc.scanMarkdownDirectory(markdownDirScanParams{
+	accumulator.scanMarkdownDirectory(markdownDirScanParams{
 		dirPath:     filepath.Join(projectRoot, ".agents", "commands"),
 		kind:        models.EntityKindPrompt,
 		scope:       models.PolicyScopeProject,
 		projectRoot: projectRoot,
 	})
-	acc.scanSkillsDirectory(skillDirScanParams{
+	accumulator.scanSkillsDirectory(skillDirScanParams{
 		dirPath:     filepath.Join(projectRoot, ".pi", "skills"),
 		harnessID:   models.HarnessPi,
 		scope:       models.PolicyScopeProject,
 		projectRoot: projectRoot,
 	})
-	acc.scanMarkdownDirectory(markdownDirScanParams{
+	accumulator.scanMarkdownDirectory(markdownDirScanParams{
 		dirPath:     filepath.Join(projectRoot, ".pi", "prompts"),
 		kind:        models.EntityKindPrompt,
 		harnessID:   models.HarnessPi,
 		scope:       models.PolicyScopeProject,
 		projectRoot: projectRoot,
 	})
-	acc.scanMarkdownDirectory(markdownDirScanParams{
+	accumulator.scanMarkdownDirectory(markdownDirScanParams{
 		dirPath:     filepath.Join(projectRoot, ".pi", "agents"),
 		kind:        models.EntityKindAgent,
 		harnessID:   models.HarnessPi,
@@ -362,8 +382,199 @@ func (s *Scanner) scanProjectRoot(ctx context.Context, acc *scanAccumulator, pro
 			scope:       models.PolicyScopeProject,
 			projectRoot: projectRoot,
 		})
-		acc.addMount(mount)
+		accumulator.addMount(mount)
 	}
+}
+
+func (accumulator *scanAccumulator) scanDotfilesHarness(root string, harnessID models.HarnessID) {
+	if !dirExists(root) {
+		return
+	}
+	accumulator.scanSkillsDirectory(skillDirScanParams{
+		dirPath:   filepath.Join(root, "skills"),
+		harnessID: harnessID,
+		scope:     models.PolicyScopeGlobal,
+	})
+	accumulator.scanMarkdownDirectory(markdownDirScanParams{
+		dirPath:   filepath.Join(root, "prompts"),
+		kind:      models.EntityKindPrompt,
+		harnessID: harnessID,
+		scope:     models.PolicyScopeGlobal,
+	})
+	accumulator.scanMarkdownDirectory(markdownDirScanParams{
+		dirPath:   filepath.Join(root, "agents"),
+		kind:      models.EntityKindAgent,
+		harnessID: harnessID,
+		scope:     models.PolicyScopeGlobal,
+	})
+}
+
+func (accumulator *scanAccumulator) scanSkillsDirectory(params skillDirScanParams) {
+	entries, err := os.ReadDir(params.dirPath)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		fullPath := filepath.Join(params.dirPath, name)
+		lstatInfo, lstatErr := os.Lstat(fullPath)
+		if lstatErr != nil {
+			continue
+		}
+		isSymlink := lstatInfo.Mode()&os.ModeSymlink != 0
+		statInfo, statErr := os.Stat(fullPath)
+		if statErr != nil {
+			if isSymlink {
+				accumulator.addAnomaly(models.DoctorIssue{
+					ID:               "issue:broken-symlink:" + shortHash(fullPath),
+					Kind:             models.IssueBrokenSymlink,
+					Severity:         models.IssueSeverityError,
+					Title:            fmt.Sprintf("Broken symlink: %s", name),
+					Detail:           fmt.Sprintf("Symlink %s points to a missing target", fullPath),
+					EntityName:       name,
+					HarnessID:        params.harnessID,
+					TargetPath:       fullPath,
+					SuggestedActions: []models.FixAction{models.FixActionRemoveBrokenLink},
+				})
+				accumulator.addMount(models.MountInstance{
+					ID:            "mount:" + shortHash(fullPath+":"+string(params.harnessID)),
+					CanonicalName: name,
+					EntityKind:    models.EntityKindSkill,
+					HarnessID:     params.harnessID,
+					Scope:         params.scope,
+					ProjectRoot:   params.projectRoot,
+					MountPath:     fullPath,
+					IsSymlink:     true,
+					IsBroken:      true,
+					DetectedMode:  models.VisibilityModeOff,
+				})
+			}
+			continue
+		}
+		if !statInfo.IsDir() {
+			continue
+		}
+
+		skillMDPath := filepath.Join(fullPath, "SKILL.md")
+		if fileExists(skillMDPath) {
+			mount := buildMountFromPath(mountBuildParams{
+				mountPath:   skillMDPath,
+				slug:        name,
+				kind:        models.EntityKindSkill,
+				harnessID:   params.harnessID,
+				scope:       params.scope,
+				projectRoot: params.projectRoot,
+				dirSymlink:  isSymlink,
+			})
+			accumulator.addMount(mount)
+			continue
+		}
+
+		if hasNestedSkillPacks(fullPath) {
+			accumulator.addAnomaly(models.DoctorIssue{
+				ID:         "issue:nested-pack:" + shortHash(fullPath),
+				Kind:       models.IssueNestedSkillPack,
+				Severity:   models.IssueSeverityWarning,
+				Title:      fmt.Sprintf("Nested skill pack: %s", name),
+				Detail:     fmt.Sprintf("Directory %s contains child skill directories instead of a direct SKILL.md", fullPath),
+				EntityName: name,
+				HarnessID:  params.harnessID,
+				TargetPath: fullPath,
+			})
+			continue
+		}
+
+		accumulator.addAnomaly(models.DoctorIssue{
+			ID:         "issue:missing-skill-md:" + shortHash(fullPath),
+			Kind:       models.IssueMissingSkillMD,
+			Severity:   models.IssueSeverityWarning,
+			Title:      fmt.Sprintf("Missing SKILL.md: %s", name),
+			Detail:     fmt.Sprintf("Directory %s inside skills root does not contain SKILL.md", fullPath),
+			EntityName: name,
+			HarnessID:  params.harnessID,
+			TargetPath: fullPath,
+		})
+	}
+}
+
+func (accumulator *scanAccumulator) scanMarkdownDirectory(params markdownDirScanParams) {
+	entries, err := os.ReadDir(params.dirPath)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".md") {
+			continue
+		}
+		fullPath := filepath.Join(params.dirPath, name)
+		lstatInfo, lstatErr := os.Lstat(fullPath)
+		if lstatErr != nil {
+			continue
+		}
+		isSymlink := lstatInfo.Mode()&os.ModeSymlink != 0
+		statInfo, statErr := os.Stat(fullPath)
+		if statErr != nil {
+			if isSymlink {
+				accumulator.addAnomaly(models.DoctorIssue{
+					ID:               "issue:broken-symlink:" + shortHash(fullPath),
+					Kind:             models.IssueBrokenSymlink,
+					Severity:         models.IssueSeverityError,
+					Title:            fmt.Sprintf("Broken symlink: %s", name),
+					Detail:           fmt.Sprintf("Symlink %s points to a missing target", fullPath),
+					EntityName:       strings.TrimSuffix(name, filepath.Ext(name)),
+					HarnessID:        params.harnessID,
+					TargetPath:       fullPath,
+					SuggestedActions: []models.FixAction{models.FixActionRemoveBrokenLink},
+				})
+			}
+			continue
+		}
+		if statInfo.IsDir() {
+			continue
+		}
+		slug := strings.TrimSuffix(name, filepath.Ext(name))
+		mount := buildMountFromPath(mountBuildParams{
+			mountPath:   fullPath,
+			slug:        slug,
+			kind:        params.kind,
+			harnessID:   params.harnessID,
+			scope:       params.scope,
+			projectRoot: params.projectRoot,
+			dirSymlink:  isSymlink,
+		})
+		accumulator.addMount(mount)
+	}
+}
+
+func (accumulator *scanAccumulator) registerSource(source models.SourceRoot) {
+	if source.ID == "" {
+		return
+	}
+	if _, exists := accumulator.sources[source.ID]; !exists {
+		accumulator.sources[source.ID] = source
+	}
+}
+
+func (accumulator *scanAccumulator) addMount(mount models.MountInstance) {
+	key := fmt.Sprintf("%s|%s|%s", mount.MountPath, mount.HarnessID, mount.EntityKind)
+	if _, exists := accumulator.seenMountKeys[key]; exists {
+		return
+	}
+	accumulator.seenMountKeys[key] = struct{}{}
+	accumulator.mounts = append(accumulator.mounts, mount)
+}
+
+func (accumulator *scanAccumulator) addAnomaly(issue models.DoctorIssue) {
+	key := fmt.Sprintf("%s|%s", issue.Kind, issue.TargetPath)
+	if _, exists := accumulator.seenIssueKeys[key]; exists {
+		return
+	}
+	accumulator.seenIssueKeys[key] = struct{}{}
+	accumulator.anomalies = append(accumulator.anomalies, issue)
 }
 
 func findGitCandidateDirs(ctx context.Context, root string, maxDepth int) ([]string, error) {
@@ -412,104 +623,6 @@ func findGitCandidateDirs(ctx context.Context, root string, maxDepth int) ([]str
 	return results, nil
 }
 
-type skillDirScanParams struct {
-	dirPath     string
-	harnessID   models.HarnessID
-	scope       models.PolicyScope
-	projectRoot string
-}
-
-func (acc *scanAccumulator) scanSkillsDirectory(params skillDirScanParams) {
-	entries, err := os.ReadDir(params.dirPath)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasPrefix(name, ".") {
-			continue
-		}
-		fullPath := filepath.Join(params.dirPath, name)
-		lstatInfo, lstatErr := os.Lstat(fullPath)
-		if lstatErr != nil {
-			continue
-		}
-		isSymlink := lstatInfo.Mode()&os.ModeSymlink != 0
-		statInfo, statErr := os.Stat(fullPath)
-		if statErr != nil {
-			if isSymlink {
-				acc.addAnomaly(models.DoctorIssue{
-					ID:               "issue:broken-symlink:" + shortHash(fullPath),
-					Kind:             models.IssueBrokenSymlink,
-					Severity:         models.IssueSeverityError,
-					Title:            fmt.Sprintf("Broken symlink: %s", name),
-					Detail:           fmt.Sprintf("Symlink %s points to a missing target", fullPath),
-					EntityName:       name,
-					HarnessID:        params.harnessID,
-					TargetPath:       fullPath,
-					SuggestedActions: []models.FixAction{models.FixActionRemoveBrokenLink},
-				})
-				acc.addMount(models.MountInstance{
-					ID:            "mount:" + shortHash(fullPath+":"+string(params.harnessID)),
-					CanonicalName: name,
-					EntityKind:    models.EntityKindSkill,
-					HarnessID:     params.harnessID,
-					Scope:         params.scope,
-					ProjectRoot:   params.projectRoot,
-					MountPath:     fullPath,
-					IsSymlink:     true,
-					IsBroken:      true,
-					DetectedMode:  models.VisibilityModeOff,
-				})
-			}
-			continue
-		}
-		if !statInfo.IsDir() {
-			continue
-		}
-
-		skillMDPath := filepath.Join(fullPath, "SKILL.md")
-		if fileExists(skillMDPath) {
-			mount := buildMountFromPath(mountBuildParams{
-				mountPath:   skillMDPath,
-				slug:        name,
-				kind:        models.EntityKindSkill,
-				harnessID:   params.harnessID,
-				scope:       params.scope,
-				projectRoot: params.projectRoot,
-				dirSymlink:  isSymlink,
-			})
-			acc.addMount(mount)
-			continue
-		}
-
-		if hasNestedSkillPacks(fullPath) {
-			acc.addAnomaly(models.DoctorIssue{
-				ID:         "issue:nested-pack:" + shortHash(fullPath),
-				Kind:       models.IssueNestedSkillPack,
-				Severity:   models.IssueSeverityWarning,
-				Title:      fmt.Sprintf("Nested skill pack: %s", name),
-				Detail:     fmt.Sprintf("Directory %s contains child skill directories instead of a direct SKILL.md", fullPath),
-				EntityName: name,
-				HarnessID:  params.harnessID,
-				TargetPath: fullPath,
-			})
-			continue
-		}
-
-		acc.addAnomaly(models.DoctorIssue{
-			ID:         "issue:missing-skill-md:" + shortHash(fullPath),
-			Kind:       models.IssueMissingSkillMD,
-			Severity:   models.IssueSeverityWarning,
-			Title:      fmt.Sprintf("Missing SKILL.md: %s", name),
-			Detail:     fmt.Sprintf("Directory %s inside skills root does not contain SKILL.md", fullPath),
-			EntityName: name,
-			HarnessID:  params.harnessID,
-			TargetPath: fullPath,
-		})
-	}
-}
-
 func hasNestedSkillPacks(dirPath string) bool {
 	children, err := os.ReadDir(dirPath)
 	if err != nil {
@@ -524,74 +637,6 @@ func hasNestedSkillPacks(dirPath string) bool {
 		}
 	}
 	return false
-}
-
-type markdownDirScanParams struct {
-	dirPath     string
-	kind        models.EntityKind
-	harnessID   models.HarnessID
-	scope       models.PolicyScope
-	projectRoot string
-}
-
-func (acc *scanAccumulator) scanMarkdownDirectory(params markdownDirScanParams) {
-	entries, err := os.ReadDir(params.dirPath)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".md") {
-			continue
-		}
-		fullPath := filepath.Join(params.dirPath, name)
-		lstatInfo, lstatErr := os.Lstat(fullPath)
-		if lstatErr != nil {
-			continue
-		}
-		isSymlink := lstatInfo.Mode()&os.ModeSymlink != 0
-		statInfo, statErr := os.Stat(fullPath)
-		if statErr != nil {
-			if isSymlink {
-				acc.addAnomaly(models.DoctorIssue{
-					ID:               "issue:broken-symlink:" + shortHash(fullPath),
-					Kind:             models.IssueBrokenSymlink,
-					Severity:         models.IssueSeverityError,
-					Title:            fmt.Sprintf("Broken symlink: %s", name),
-					Detail:           fmt.Sprintf("Symlink %s points to a missing target", fullPath),
-					EntityName:       strings.TrimSuffix(name, filepath.Ext(name)),
-					HarnessID:        params.harnessID,
-					TargetPath:       fullPath,
-					SuggestedActions: []models.FixAction{models.FixActionRemoveBrokenLink},
-				})
-			}
-			continue
-		}
-		if statInfo.IsDir() {
-			continue
-		}
-		slug := strings.TrimSuffix(name, filepath.Ext(name))
-		mount := buildMountFromPath(mountBuildParams{
-			mountPath:   fullPath,
-			slug:        slug,
-			kind:        params.kind,
-			harnessID:   params.harnessID,
-			scope:       params.scope,
-			projectRoot: params.projectRoot,
-			dirSymlink:  isSymlink,
-		})
-		acc.addMount(mount)
-	}
-}
-
-type mountBuildParams struct {
-	mountPath   string
-	slug        string
-	kind        models.EntityKind
-	harnessID   models.HarnessID
-	scope       models.PolicyScope
-	projectRoot string
-	dirSymlink  bool
 }
 
 func buildMountFromPath(params mountBuildParams) models.MountInstance {
@@ -624,38 +669,11 @@ func buildMountFromPath(params mountBuildParams) models.MountInstance {
 	}
 }
 
-func (acc *scanAccumulator) registerSource(source models.SourceRoot) {
-	if source.ID == "" {
-		return
-	}
-	if _, exists := acc.sources[source.ID]; !exists {
-		acc.sources[source.ID] = source
-	}
-}
-
-func (acc *scanAccumulator) addMount(mount models.MountInstance) {
-	key := fmt.Sprintf("%s|%s|%s", mount.MountPath, mount.HarnessID, mount.EntityKind)
-	if _, exists := acc.seenMountKeys[key]; exists {
-		return
-	}
-	acc.seenMountKeys[key] = struct{}{}
-	acc.mounts = append(acc.mounts, mount)
-}
-
-func (acc *scanAccumulator) addAnomaly(issue models.DoctorIssue) {
-	key := fmt.Sprintf("%s|%s", issue.Kind, issue.TargetPath)
-	if _, exists := acc.seenIssueKeys[key]; exists {
-		return
-	}
-	acc.seenIssueKeys[key] = struct{}{}
-	acc.anomalies = append(acc.anomalies, issue)
-}
-
-func buildEntitiesAndResolve(acc *scanAccumulator) ([]models.Entity, []models.MountInstance) {
+func buildEntitiesAndResolve(accumulator *scanAccumulator) resolvedEntitiesResult {
 	byRealPath := make(map[string]*models.Entity)
 	entityOrder := make([]string, 0)
 
-	for _, mount := range acc.mounts {
+	for _, mount := range accumulator.mounts {
 		if mount.IsBroken {
 			continue
 		}
@@ -672,11 +690,12 @@ func buildEntitiesAndResolve(acc *scanAccumulator) ([]models.Entity, []models.Mo
 
 		entity, exists := byRealPath[realPath]
 		if !exists {
-			created := createEntityFromMount(acc, mount)
+			created := createEntityFromMount(accumulator, mount)
 			byRealPath[realPath] = &created
 			entityOrder = append(entityOrder, realPath)
 			entity = &created
 		}
+		attachMatchingWorktreeDeltas(accumulator, entity, mount)
 		mount.EntityID = entity.ID
 		entity.Mounts = append(entity.Mounts, mount)
 	}
@@ -686,13 +705,13 @@ func buildEntitiesAndResolve(acc *scanAccumulator) ([]models.Entity, []models.Mo
 		entities = append(entities, *byRealPath[realPath])
 	}
 
-	entities = mergeSplitBrainGlobalSkills(acc, entities)
+	entities = mergeSplitBrainGlobalSkills(accumulator, entities)
 
-	allMounts := make([]models.MountInstance, 0, len(acc.mounts))
+	allMounts := make([]models.MountInstance, 0, len(accumulator.mounts))
 	for _, entity := range entities {
 		allMounts = append(allMounts, entity.Mounts...)
 	}
-	for _, mount := range acc.mounts {
+	for _, mount := range accumulator.mounts {
 		if mount.IsBroken {
 			allMounts = append(allMounts, mount)
 		}
@@ -708,12 +727,45 @@ func buildEntitiesAndResolve(acc *scanAccumulator) ([]models.Entity, []models.Mo
 		return entities[i].ID < entities[j].ID
 	})
 
-	return entities, allMounts
+	return resolvedEntitiesResult{
+		entities: entities,
+		mounts:   allMounts,
+	}
 }
 
-func createEntityFromMount(acc *scanAccumulator, mount models.MountInstance) models.Entity {
-	source := classifySourceForPath(acc, mount.RealPath, mount.ProjectRoot)
-	acc.registerSource(source)
+func attachMatchingWorktreeDeltas(accumulator *scanAccumulator, entity *models.Entity, mount models.MountInstance) {
+	if mount.ProjectRoot == "" {
+		return
+	}
+	projectDeltas, hasDeltas := accumulator.projectDeltas[mount.ProjectRoot]
+	if !hasDeltas {
+		return
+	}
+	relPath, relErr := filepath.Rel(mount.ProjectRoot, mount.MountPath)
+	if relErr != nil {
+		return
+	}
+	slashedRel := filepath.ToSlash(relPath)
+	existingKeys := make(map[string]struct{}, len(entity.WorktreeDeltas))
+	for _, existing := range entity.WorktreeDeltas {
+		existingKeys[existing.WorktreePath+"|"+existing.RelativePath] = struct{}{}
+	}
+	for _, delta := range projectDeltas {
+		if delta.RelativePath != slashedRel {
+			continue
+		}
+		key := delta.WorktreePath + "|" + delta.RelativePath
+		if _, exists := existingKeys[key]; exists {
+			continue
+		}
+		existingKeys[key] = struct{}{}
+		entity.WorktreeDeltas = append(entity.WorktreeDeltas, delta)
+	}
+}
+
+func createEntityFromMount(accumulator *scanAccumulator, mount models.MountInstance) models.Entity {
+	source := classifySourceForPath(accumulator, mount.RealPath, mount.ProjectRoot)
+	accumulator.registerSource(source)
 
 	rawBytes, readErr := os.ReadFile(mount.RealPath)
 	rawContent := ""
@@ -728,7 +780,10 @@ func createEntityFromMount(acc *scanAccumulator, mount models.MountInstance) mod
 		updatedAt = statInfo.ModTime().UTC()
 	}
 
-	frontmatter, body, blocks, _ := acc.parser(mount.EntityKind, rawContent)
+	parsed, _ := accumulator.parser(mount.EntityKind, rawContent)
+	frontmatter := parsed.Frontmatter
+	body := parsed.Body
+	blocks := parsed.Blocks
 
 	canonicalName := mount.CanonicalName
 	if canonicalName == "" {
@@ -738,7 +793,7 @@ func createEntityFromMount(acc *scanAccumulator, mount models.MountInstance) mod
 	if frontmatter.Name != "" {
 		displayName = frontmatter.Name
 		if mount.EntityKind == models.EntityKindSkill && frontmatter.Name != canonicalName {
-			acc.addAnomaly(models.DoctorIssue{
+			accumulator.addAnomaly(models.DoctorIssue{
 				ID:            "issue:name-mismatch:" + shortHash(mount.RealPath),
 				Kind:          models.IssueNameMismatch,
 				Severity:      models.IssueSeverityWarning,
@@ -754,51 +809,35 @@ func createEntityFromMount(acc *scanAccumulator, mount models.MountInstance) mod
 
 	entityID := fmt.Sprintf("entity:%s:%s", mount.EntityKind, shortHash(mount.RealPath))
 
-	var deltas []models.WorktreeDelta
-	if mount.ProjectRoot != "" {
-		if projectDeltas, hasDeltas := acc.projectDeltas[mount.ProjectRoot]; hasDeltas {
-			relPath, relErr := filepath.Rel(mount.ProjectRoot, mount.MountPath)
-			if relErr == nil {
-				slashedRel := filepath.ToSlash(relPath)
-				for _, delta := range projectDeltas {
-					if delta.RelativePath == slashedRel {
-						deltas = append(deltas, delta)
-					}
-				}
-			}
-		}
-	}
-
 	return models.Entity{
-		ID:             entityID,
-		Kind:           mount.EntityKind,
-		CanonicalName:  canonicalName,
-		DisplayName:    displayName,
-		CanonicalPath:  mount.RealPath,
-		SourceID:       source.ID,
-		SourceLabel:    source.Label,
-		ProjectRoot:    mount.ProjectRoot,
-		ContentSHA256:  contentSHA,
-		Description:    frontmatter.Description,
-		Frontmatter:    frontmatter,
-		Blocks:         blocks,
-		WorktreeDeltas: deltas,
-		BodyTokens:     estimateTokens(body),
-		DescTokens:     estimateTokens(frontmatter.Description),
-		IsBuiltin:      mount.IsBuiltin,
-		UpdatedAt:      updatedAt,
+		ID:            entityID,
+		Kind:          mount.EntityKind,
+		CanonicalName: canonicalName,
+		DisplayName:   displayName,
+		CanonicalPath: mount.RealPath,
+		SourceID:      source.ID,
+		SourceLabel:   source.Label,
+		ProjectRoot:   mount.ProjectRoot,
+		ContentSHA256: contentSHA,
+		Description:   frontmatter.Description,
+		Frontmatter:   frontmatter,
+		Blocks:        blocks,
+		BodyTokens:    domain.EstimateTokens(body),
+		DescTokens:    domain.EstimateTokens(frontmatter.Description),
+		IsBuiltin:     mount.IsBuiltin,
+		UpdatedAt:     updatedAt,
 	}
 }
 
-func mergeSplitBrainGlobalSkills(acc *scanAccumulator, entities []models.Entity) []models.Entity {
-	sharedPrefix := filepath.Clean(filepath.Join(acc.homeDir, ".agents", "skills")) + string(filepath.Separator)
+func mergeSplitBrainGlobalSkills(accumulator *scanAccumulator, entities []models.Entity) []models.Entity {
+	sharedPrefix := filepath.Clean(filepath.Join(accumulator.homeDir, ".agents", "skills")) + string(filepath.Separator)
 
 	gitSkillByName := make(map[string]int)
 	for index, entity := range entities {
 		if entity.Kind != models.EntityKindSkill || entity.ProjectRoot != "" {
 			continue
 		}
-		source, exists := acc.sources[entity.SourceID]
+		source, exists := accumulator.sources[entity.SourceID]
 		if exists && source.Kind == models.SourceKindGitRepo {
 			gitSkillByName[entity.CanonicalName] = index
 		}
@@ -841,7 +880,7 @@ func mergeSplitBrainGlobalSkills(acc *scanAccumulator, entities []models.Entity)
 	return filtered
 }
 
-func classifySourceForPath(acc *scanAccumulator, realPath string, projectRoot string) models.SourceRoot {
+func classifySourceForPath(accumulator *scanAccumulator, realPath string, projectRoot string) models.SourceRoot {
 	slashed := filepath.ToSlash(realPath)
 	switch {
 	case strings.Contains(slashed, "/opt/homebrew/") || strings.Contains(slashed, "/usr/local/Cellar/"):
@@ -857,23 +896,23 @@ func classifySourceForPath(acc *scanAccumulator, realPath string, projectRoot st
 		return models.SourceRoot{
 			ID:       "source:engineering-standards",
 			Kind:     models.SourceKindGitRepo,
-			RootPath: filepath.Join(acc.homeDir, "work", "engineering-standards"),
+			RootPath: filepath.Join(accumulator.homeDir, "work", "engineering-standards"),
 			Label:    "engineering-standards",
 			Enabled:  true,
 		}
-	case strings.HasPrefix(realPath, filepath.Join(acc.homeDir, "dotfiles")):
+	case strings.HasPrefix(realPath, filepath.Join(accumulator.homeDir, "dotfiles")):
 		return models.SourceRoot{
 			ID:       "source:dotfiles",
 			Kind:     models.SourceKindGitRepo,
-			RootPath: filepath.Join(acc.homeDir, "dotfiles"),
+			RootPath: filepath.Join(accumulator.homeDir, "dotfiles"),
 			Label:    "dotfiles",
 			Enabled:  true,
 		}
-	case strings.HasPrefix(realPath, filepath.Join(acc.homeDir, ".agents", "skills")):
+	case strings.HasPrefix(realPath, filepath.Join(accumulator.homeDir, ".agents", "skills")):
 		return models.SourceRoot{
 			ID:       "source:shared-global",
 			Kind:     models.SourceKindSharedGlobal,
-			RootPath: filepath.Join(acc.homeDir, ".agents", "skills"),
+			RootPath: filepath.Join(accumulator.homeDir, ".agents", "skills"),
 			Label:    "~/.agents/skills",
 			Enabled:  true,
 		}
@@ -896,73 +935,79 @@ func classifySourceForPath(acc *scanAccumulator, realPath string, projectRoot st
 	}
 }
 
-func parseDocumentFallback(kind models.EntityKind, raw string) (models.FrontmatterMeta, string, []models.MarkdownBlock, error) {
+func parseDocumentFallback(kind models.EntityKind, raw string) (DocumentParseOutput, error) {
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
 	lines := strings.Split(normalized, "\n")
 
 	var meta models.FrontmatterMeta
 	bodyStartLine := 0
 
-	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
-		endIndex := -1
-		for index := 1; index < len(lines); index++ {
-			if strings.TrimSpace(lines[index]) == "---" {
-				endIndex = index
-				break
-			}
-		}
+	firstTrimmed := ""
+	if len(lines) > 0 {
+		firstTrimmed = strings.TrimSpace(lines[0])
+	}
+
+	switch firstTrimmed {
+	case "---":
+		endIndex := findClosingDelimiter(lines, "---")
 		if endIndex > 0 {
 			yamlText := strings.Join(lines[1:endIndex], "\n")
 			meta = parseFrontmatterYAML(yamlText)
 			bodyStartLine = endIndex + 1
 		}
+	case "+++":
+		endIndex := findClosingDelimiter(lines, "+++")
+		if endIndex > 0 {
+			tomlText := strings.Join(lines[1:endIndex], "\n")
+			meta = parseFrontmatterTOML(tomlText)
+			bodyStartLine = endIndex + 1
+		}
+	default:
+		if kind == models.EntityKindAgent && strings.Contains(normalized, "developer_instructions") {
+			meta = parseFrontmatterTOML(normalized)
+			body := stringFromMap(meta.RawFields, "developer_instructions")
+			return DocumentParseOutput{
+				Frontmatter: meta,
+				Body:        body,
+				Blocks:      domain.SplitMarkdownBlocks(body, 1),
+			}, nil
+		}
 	}
 
-	bodyLines := lines[bodyStartLine:]
-	body := strings.Join(bodyLines, "\n")
-	blocks := splitMarkdownBlocks(bodyLines, bodyStartLine+1)
-	_ = kind
-	return meta, body, blocks, nil
+	body := strings.Join(lines[bodyStartLine:], "\n")
+	blocks := domain.SplitMarkdownBlocks(body, bodyStartLine+1)
+	return DocumentParseOutput{
+		Frontmatter: meta,
+		Body:        body,
+		Blocks:      blocks,
+	}, nil
+}
+
+func findClosingDelimiter(lines []string, delimiter string) int {
+	for index := 1; index < len(lines); index++ {
+		if strings.TrimSpace(lines[index]) == delimiter {
+			return index
+		}
+	}
+	return -1
 }
 
 func parseFrontmatterYAML(yamlText string) models.FrontmatterMeta {
 	rawFields := make(map[string]any)
-	lines := strings.Split(yamlText, "\n")
-	currentListKey := ""
+	_ = yaml.Unmarshal([]byte(yamlText), &rawFields)
+	return buildFrontmatterMeta(rawFields)
+}
 
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "- ") && currentListKey != "" {
-			item := strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")), `"'`)
-			existing, _ := rawFields[currentListKey].([]any)
-			rawFields[currentListKey] = append(existing, item)
-			continue
-		}
-		colonIndex := strings.Index(trimmed, ":")
-		if colonIndex <= 0 {
-			continue
-		}
-		key := strings.TrimSpace(trimmed[:colonIndex])
-		val := strings.TrimSpace(trimmed[colonIndex+1:])
-		currentListKey = ""
-		if val == "" {
-			currentListKey = key
-			continue
-		}
-		unquoted := strings.Trim(val, `"'`)
-		switch strings.ToLower(unquoted) {
-		case "true":
-			rawFields[key] = true
-		case "false":
-			rawFields[key] = false
-		default:
-			rawFields[key] = unquoted
-		}
+func parseFrontmatterTOML(tomlText string) models.FrontmatterMeta {
+	rawFields := make(map[string]any)
+	_ = toml.Unmarshal([]byte(tomlText), &rawFields)
+	return buildFrontmatterMeta(rawFields)
+}
+
+func buildFrontmatterMeta(rawFields map[string]any) models.FrontmatterMeta {
+	if rawFields == nil {
+		rawFields = make(map[string]any)
 	}
-
 	meta := models.FrontmatterMeta{
 		Name:         stringFromMap(rawFields, "name"),
 		Description:  stringFromMap(rawFields, "description"),
@@ -975,62 +1020,9 @@ func parseFrontmatterYAML(yamlText string) models.FrontmatterMeta {
 		meta.DisableModelInvocation = value
 	}
 	if value, ok := rawFields["allow-implicit-invocation"].(bool); ok {
-		meta.AllowImplicitInvocation = &value
+		meta.AllowImplicitInvocation = new(value)
 	}
 	return meta
-}
-
-func splitMarkdownBlocks(lines []string, startLineOffset int) []models.MarkdownBlock {
-	blocks := make([]models.MarkdownBlock, 0)
-	currentHeading := ""
-	currentStart := -1
-	currentLines := make([]string, 0)
-
-	flush := func(endLine int) {
-		text := strings.TrimSpace(strings.Join(currentLines, "\n"))
-		if text == "" {
-			currentLines = nil
-			currentStart = -1
-			return
-		}
-		blockID := fmt.Sprintf("B%d", len(blocks)+1)
-		blocks = append(blocks, models.MarkdownBlock{
-			ID:        blockID,
-			LineStart: currentStart,
-			LineEnd:   endLine,
-			Heading:   currentHeading,
-			Text:      text,
-		})
-		currentLines = nil
-		currentStart = -1
-	}
-
-	for index, line := range lines {
-		lineNum := startLineOffset + index
-		trimmed := strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(trimmed, "#"):
-			if len(currentLines) > 0 {
-				flush(lineNum - 1)
-			}
-			currentHeading = strings.TrimSpace(strings.TrimLeft(trimmed, "#"))
-			currentStart = lineNum
-			currentLines = []string{line}
-		case trimmed == "":
-			if len(currentLines) > 0 {
-				flush(lineNum - 1)
-			}
-		default:
-			if currentStart < 0 {
-				currentStart = lineNum
-			}
-			currentLines = append(currentLines, line)
-		}
-	}
-	if len(currentLines) > 0 {
-		flush(startLineOffset + len(lines) - 1)
-	}
-	return blocks
 }
 
 func stringFromMap(values map[string]any, key string) string {
@@ -1050,17 +1042,26 @@ func stringSliceFromMap(values map[string]any, key string) []string {
 	if !exists || raw == nil {
 		return nil
 	}
-	items, ok := raw.([]any)
-	if !ok {
+	switch typed := raw.(type) {
+	case []any:
+		result := make([]string, 0, len(typed))
+		for _, item := range typed {
+			if text, isStr := item.(string); isStr && strings.TrimSpace(text) != "" {
+				result = append(result, strings.TrimSpace(text))
+			}
+		}
+		return result
+	case []string:
+		result := make([]string, 0, len(typed))
+		for _, item := range typed {
+			if trimmed := strings.TrimSpace(item); trimmed != "" {
+				result = append(result, trimmed)
+			}
+		}
+		return result
+	default:
 		return nil
 	}
-	result := make([]string, 0, len(items))
-	for _, item := range items {
-		if text, isStr := item.(string); isStr && strings.TrimSpace(text) != "" {
-			result = append(result, strings.TrimSpace(text))
-		}
-	}
-	return result
 }
 
 func deriveSlugFromPath(path string, kind models.EntityKind) string {
@@ -1069,14 +1070,6 @@ func deriveSlugFromPath(path string, kind models.EntityKind) string {
 	}
 	base := filepath.Base(path)
 	return strings.TrimSuffix(base, filepath.Ext(base))
-}
-
-func estimateTokens(text string) int {
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
-		return 0
-	}
-	return (len(trimmed) + 3) / 4
 }
 
 func shortHash(value string) string {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 )
 
 func TestMaskAPIKeyAndConfigPersistence(t *testing.T) {
+	ctx := context.Background()
 	tests := []struct {
 		name string
 		key  string
@@ -32,16 +34,23 @@ func TestMaskAPIKeyAndConfigPersistence(t *testing.T) {
 		})
 	}
 
-	t.Run("save and load config with defaults", func(t *testing.T) {
+	t.Run("save and load config with defaults and 0600 mode", func(t *testing.T) {
 		configPath := filepath.Join(t.TempDir(), "jev.json")
 		saved := models.JevConfig{
 			Provider: models.JevProviderOpenRouter,
 			APIKey:   "sk-or-v1-secretkey9999",
 		}
-		if err := SaveConfig(configPath, saved); err != nil {
+		if err := SaveConfig(ctx, configPath, saved); err != nil {
 			t.Fatalf("SaveConfig error = %v", err)
 		}
-		loaded, err := LoadConfig(configPath)
+		info, statErr := os.Stat(configPath)
+		if statErr != nil {
+			t.Fatalf("Stat error = %v", statErr)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("config file mode = %o, want 0600", info.Mode().Perm())
+		}
+		loaded, err := LoadConfig(ctx, configPath)
 		if err != nil {
 			t.Fatalf("LoadConfig error = %v", err)
 		}
@@ -82,14 +91,14 @@ func TestClientAnalyzeEntityPass1AndPass1bGrounding(t *testing.T) {
 					"recommend_manual": map[string]any{
 						"noul": 0.82,
 					},
-					"rel__sql_review": map[string]any{
+					"rel__c0_sql_review": map[string]any{
 						"choice": "mandatory_invoke",
 						"probabilities": map[string]any{
 							"none":             0.05,
 							"mandatory_invoke": 0.95,
 						},
 					},
-					"rel__unrelated": map[string]any{
+					"rel__c1_unrelated": map[string]any{
 						"choice": "none",
 						"probabilities": map[string]any{
 							"none": 0.92,
@@ -106,7 +115,7 @@ func TestClientAnalyzeEntityPass1AndPass1bGrounding(t *testing.T) {
 
 		_ = json.NewEncoder(writer).Encode(map[string]any{
 			"answers": map[string]any{
-				"anchor__sql_review": map[string]any{
+				"anchor__c0_sql_review": map[string]any{
 					"choice": "B2",
 				},
 			},
@@ -169,12 +178,74 @@ func TestClientAnalyzeEntityPass1AndPass1bGrounding(t *testing.T) {
 	}
 }
 
+func TestClientAnalyzeEntityUniqueQuestionKeysNoCollision(t *testing.T) {
+	var seenRelationKeys []string
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		payload := make(map[string]any)
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		questions, _ := payload["questions"].(map[string]any)
+		answers := make(map[string]any)
+		for key := range questions {
+			if strings.HasPrefix(key, "rel__") {
+				seenRelationKeys = append(seenRelationKeys, key)
+				answers[key] = map[string]any{
+					"choice": "conditional_invoke",
+					"probabilities": map[string]any{
+						"none":               0.1,
+						"conditional_invoke": 0.9,
+					},
+				}
+			}
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(writer).Encode(map[string]any{
+			"answers": answers,
+		})
+	}))
+	defer server.Close()
+
+	client := NewClient(server.Client())
+	config := models.JevConfig{
+		Provider: models.JevProviderOpenRouter,
+		APIKey:   "test-secret-key",
+		BaseURL:  server.URL,
+		Model:    DefaultOpenRouterModel,
+	}
+
+	input := EntityAnalysisInput{
+		Entity: models.Entity{
+			ID:            "entity:skill:src",
+			Kind:          models.EntityKindSkill,
+			CanonicalName: "go-ci",
+			Description:   "Run go tests",
+		},
+		Candidates: []models.Entity{
+			{ID: "entity:skill:1", Kind: models.EntityKindSkill, CanonicalName: "go-test", Description: "Run go-test"},
+			{ID: "entity:skill:2", Kind: models.EntityKindSkill, CanonicalName: "go_test", Description: "Run go_test"},
+		},
+	}
+
+	result, err := client.AnalyzeEntity(context.Background(), config, input)
+	if err != nil {
+		t.Fatalf("AnalyzeEntity error = %v", err)
+	}
+	if len(seenRelationKeys) != 2 {
+		t.Fatalf("expected 2 distinct relation question keys, got %d (%v)", len(seenRelationKeys), seenRelationKeys)
+	}
+	if len(result.Edges) != 2 {
+		t.Fatalf("expected 2 edges for go-test and go_test, got %d (%+v)", len(result.Edges), result.Edges)
+	}
+}
+
 func TestClientAnalyzeCollisionsPass2(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(writer).Encode(map[string]any{
 			"decisions": map[string]any{
-				"overlap__go_test__go_testing": map[string]any{
+				"overlap__p0_go_test__go_testing": map[string]any{
 					"noul": 0.88,
 				},
 			},
@@ -199,17 +270,17 @@ func TestClientAnalyzeCollisionsPass2(t *testing.T) {
 		{ID: "e2", Kind: models.EntityKindSkill, CanonicalName: "go-testing", DomainTag: "go_backend", Description: "Write go unit tests"},
 	}
 
-	collisions, tokens, cost, err := client.AnalyzeCollisions(context.Background(), config, autoSkills)
+	result, err := client.AnalyzeCollisions(context.Background(), config, autoSkills)
 	if err != nil {
 		t.Fatalf("AnalyzeCollisions error = %v", err)
 	}
-	if tokens != 350 || cost != 0.0015 {
-		t.Fatalf("usage = (%d, %v), want (350, 0.0015)", tokens, cost)
+	if result.InputTokens != 350 || result.CostUSD != 0.0015 {
+		t.Fatalf("usage = (%d, %v), want (350, 0.0015)", result.InputTokens, result.CostUSD)
 	}
-	if len(collisions) != 1 {
-		t.Fatalf("len(collisions) = %d, want 1", len(collisions))
+	if len(result.Records) != 1 {
+		t.Fatalf("len(Records) = %d, want 1", len(result.Records))
 	}
-	if collisions[0].Probability != 0.88 {
-		t.Fatalf("Probability = %v, want 0.88", collisions[0].Probability)
+	if result.Records[0].Probability != 0.88 {
+		t.Fatalf("Probability = %v, want 0.88", result.Records[0].Probability)
 	}
 }
