@@ -36,6 +36,9 @@ func TestScannerScanSymlinkCollapseSplitBrainAndAnomalies(t *testing.T) {
 	}
 	writeTestFile(t, filepath.Join(sharedSkillsDir, "synced", "nested-one", "SKILL.md"), "---\nname: nested-one\n---\nbody\n")
 	writeTestFile(t, filepath.Join(sharedSkillsDir, "mismatch-dir", "SKILL.md"), "---\nname: different-name\n---\nbody\n")
+	if err := os.Symlink(filepath.Join(sharedSkillsDir, "drift-skill"), filepath.Join(sharedSkillsDir, "drift-skill-alias")); err != nil {
+		t.Fatalf("Symlink alias: %v", err)
+	}
 
 	projectDir := filepath.Join(homeDir, "work", "demo-project")
 	initGitRepo(t, projectDir)
@@ -123,6 +126,19 @@ func TestScannerScanSymlinkCollapseSplitBrainAndAnomalies(t *testing.T) {
 					if issue.Kind == models.IssueNameMismatch {
 						t.Fatalf("doctor derives name_mismatch from the entity; scanner must not duplicate it, got %+v", issue)
 					}
+				}
+			},
+		},
+		{
+			name: "aliased skill symlinks with different names get distinct entity IDs",
+			check: func(t *testing.T) {
+				primary, okPrimary := entityByName["drift-skill"]
+				alias, okAlias := entityByName["drift-skill-alias"]
+				if !okPrimary || !okAlias {
+					t.Fatalf("expected both drift-skill and drift-skill-alias entities")
+				}
+				if primary.ID == alias.ID {
+					t.Fatalf("expected distinct entity IDs for aliased skills, both got %q", primary.ID)
 				}
 			},
 		},

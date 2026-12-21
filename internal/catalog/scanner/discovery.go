@@ -904,7 +904,14 @@ func createEntityFromMount(
 		displayName = parsed.Frontmatter.Name
 	}
 
-	entityID := fmt.Sprintf("entity:%s:%s", mount.EntityKind, shortHash(documentPath))
+	identityTarget := documentPath
+	if mount.EntityKind == models.EntityKindSkill {
+		identityTarget = canonicalName
+	}
+	if mount.ProjectRoot != "" {
+		identityTarget = identityTarget + "\x00" + mount.ProjectRoot
+	}
+	entityID := fmt.Sprintf("entity:%s:%s", mount.EntityKind, shortHash(identityTarget))
 
 	return models.Entity{
 		ID:            entityID,

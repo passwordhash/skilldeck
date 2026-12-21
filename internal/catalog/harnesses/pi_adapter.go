@@ -654,20 +654,23 @@ func (a *PiAdapter) syncSkillPolicy(ctx context.Context, item SyncPolicyItem, sk
 	piMount := filepath.Join(a.homeDir, ".pi", "agent", "skills", item.Entity.CanonicalName)
 	// sharedMount and canonicalDir name the same directory through a symlinked HOME: keep
 	// one entry, otherwise the pair never matches on the way back to auto or manual.
-	if sameRealPath(sharedMount, canonicalDir) {
+	if sameRealPath(filepath.Dir(sharedMount), filepath.Dir(canonicalDir)) {
 		sharedMount = canonicalDir
 	}
 	switch item.Mode {
 	case models.VisibilityModeOff:
+		if err := a.removeManagedPiSymlink(piMount); err != nil {
+			return nil, fmt.Errorf("syncSkillPolicy: %w", err)
+		}
 		skillsList = removeListEntry(skillsList, "+"+projectionPath)
 		skillsList = addUniqueListEntry(skillsList, "-"+canonicalDir)
 		if sharedMount != canonicalDir && pathExists(sharedMount) {
 			skillsList = addUniqueListEntry(skillsList, "-"+sharedMount)
 		}
-		if err := projectionManager.RemoveProjection(ctx, projectionPath); err != nil {
-			return nil, fmt.Errorf("syncSkillPolicy: %w", err)
+		if piMount != canonicalDir && pathExists(piMount) {
+			skillsList = addUniqueListEntry(skillsList, "-"+piMount)
 		}
-		if err := a.removeManagedPiSymlink(piMount); err != nil {
+		if err := projectionManager.RemoveProjection(ctx, projectionPath); err != nil {
 			return nil, fmt.Errorf("syncSkillPolicy: %w", err)
 		}
 	case models.VisibilityModeManual:
@@ -676,6 +679,7 @@ func (a *PiAdapter) syncSkillPolicy(ctx context.Context, item SyncPolicyItem, sk
 		}
 		skillsList = removeListEntry(skillsList, "-"+canonicalDir)
 		skillsList = removeListEntry(skillsList, "-"+sharedMount)
+		skillsList = removeListEntry(skillsList, "-"+piMount)
 		createdPath, err := projectionManager.EnsurePiManualSkill(ctx, item.Entity)
 		if err != nil {
 			return nil, fmt.Errorf("syncSkillPolicy: %w", err)
@@ -685,10 +689,14 @@ func (a *PiAdapter) syncSkillPolicy(ctx context.Context, item SyncPolicyItem, sk
 			originalMount = sharedMount
 		}
 		skillsList = addUniqueListEntry(skillsList, "-"+originalMount)
+		if piMount != originalMount && pathExists(piMount) {
+			skillsList = addUniqueListEntry(skillsList, "-"+piMount)
+		}
 		skillsList = addUniqueListEntry(skillsList, "+"+createdPath)
 	case models.VisibilityModeAuto:
 		skillsList = removeListEntry(skillsList, "-"+canonicalDir)
 		skillsList = removeListEntry(skillsList, "-"+sharedMount)
+		skillsList = removeListEntry(skillsList, "-"+piMount)
 		skillsList = removeListEntry(skillsList, "+"+projectionPath)
 		if err := projectionManager.RemoveProjection(ctx, projectionPath); err != nil {
 			return nil, fmt.Errorf("syncSkillPolicy: %w", err)
