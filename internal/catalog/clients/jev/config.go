@@ -72,23 +72,28 @@ func SaveConfig(ctx context.Context, configPath string, config models.JevConfig)
 }
 
 func applyConfigDefaults(config models.JevConfig) models.JevConfig {
+	trimmedKey := strings.TrimSpace(config.APIKey)
 	if config.Provider == "" {
-		config.Provider = models.JevProviderOpenRouter
+		if strings.HasPrefix(trimmedKey, "apikey_") {
+			config.Provider = models.JevProviderTypeSafe
+		} else {
+			config.Provider = models.JevProviderOpenRouter
+		}
 	}
 	switch config.Provider {
 	case models.JevProviderTypeSafe:
-		if config.BaseURL == "" {
+		if config.BaseURL == "" || config.BaseURL == DefaultOpenRouterBaseURL {
 			config.BaseURL = DefaultTypeSafeBaseURL
 		}
-		if config.Model == "" {
+		if config.Model == "" || config.Model == DefaultOpenRouterModel {
 			config.Model = DefaultTypeSafeModel
 		}
 	default:
 		config.Provider = models.JevProviderOpenRouter
-		if config.BaseURL == "" {
+		if config.BaseURL == "" || config.BaseURL == DefaultTypeSafeBaseURL {
 			config.BaseURL = DefaultOpenRouterBaseURL
 		}
-		if config.Model == "" {
+		if config.Model == "" || config.Model == DefaultTypeSafeModel {
 			config.Model = DefaultOpenRouterModel
 		}
 	}

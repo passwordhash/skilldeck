@@ -79,6 +79,15 @@ func TestClientAnalyzeEntityPass1AndPass1bGrounding(t *testing.T) {
 			return
 		}
 		questions, _ := payload["questions"].(map[string]any)
+		for qKey, rawQ := range questions {
+			qMap, _ := rawQ.(map[string]any)
+			if qMap["type"] == "choice" {
+				criteriaMap, isObject := qMap["criteria"].(map[string]any)
+				if !isObject || len(criteriaMap) < 2 {
+					t.Errorf("question %q choice criteria must be a dictionary with >=2 entries, got %T (%v)", qKey, qMap["criteria"], qMap["criteria"])
+				}
+			}
+		}
 		callCount.Add(1)
 
 		writer.Header().Set("Content-Type", "application/json")
@@ -282,5 +291,34 @@ func TestClientAnalyzeCollisionsPass2(t *testing.T) {
 	}
 	if result.Records[0].Probability != 0.88 {
 		t.Fatalf("Probability = %v, want 0.88", result.Records[0].Probability)
+	}
+}
+
+func TestConfigProviderDefaultSwitchingAndTypeSafePrefix(t *testing.T) {
+	ctx := context.Background()
+	configPath := filepath.Join(t.TempDir(), "config.json")
+
+	err := SaveConfig(ctx, configPath, models.JevConfig{
+		Provider: models.JevProviderTypeSafe,
+		APIKey:   "apikey_1234567890abcdef",
+		BaseURL:  DefaultOpenRouterBaseURL,
+		Model:    DefaultOpenRouterModel,
+	})
+	if err != nil {
+		t.Fatalf("SaveConfig error = %v", err)
+	}
+
+	loaded, err := LoadConfig(ctx, configPath)
+	if err != nil {
+		t.Fatalf("LoadConfig error = %v", err)
+	}
+	if loaded.Provider != models.JevProviderTypeSafe {
+		t.Fatalf("Provider = %q, want %q", loaded.Provider, models.JevProviderTypeSafe)
+	}
+	if loaded.BaseURL != DefaultTypeSafeBaseURL {
+		t.Fatalf("BaseURL = %q, want %q", loaded.BaseURL, DefaultTypeSafeBaseURL)
+	}
+	if loaded.Model != DefaultTypeSafeModel {
+		t.Fatalf("Model = %q, want %q", loaded.Model, DefaultTypeSafeModel)
 	}
 }

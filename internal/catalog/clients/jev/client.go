@@ -27,22 +27,22 @@ const (
 	collisionThreshold        = 0.65
 )
 
-var domainTagChoices = []string{
-	"go_backend",
-	"frontend",
-	"git_review",
-	"product_planning",
-	"infra_devops",
-	"agent_orchestration",
-	"general",
+var domainTagCriteria = map[string]string{
+	"go_backend":          "Go backend services, HTTP APIs, SQLite/databases, concurrency, and Go tooling.",
+	"frontend":            "Web UI, React, TypeScript, CSS, design systems, and browser workflows.",
+	"git_review":          "Git commits, branches, diffs, pull/merge requests, and code review.",
+	"product_planning":    "Product specs, architecture design, task planning, and requirements.",
+	"infra_devops":        "Docker, CI/CD, Linux/shell operations, deployments, and observability.",
+	"agent_orchestration": "Multi-agent orchestration, subagent delegation, prompts, and harness routing.",
+	"general":             "General-purpose utility or cross-domain developer workflow.",
 }
 
-var relationChoices = []string{
-	"none",
-	"mandatory_invoke",
-	"conditional_invoke",
-	"spawns_agent",
-	"handoff_partner",
+var relationCriteria = map[string]string{
+	"none":               "No direct invocation, delegation, or workflow dependency on this target.",
+	"mandatory_invoke":   "source_entity explicitly requires invoking or running this target.",
+	"conditional_invoke": "source_entity conditionally recommends or invokes this target when relevant.",
+	"spawns_agent":       "source_entity spawns or delegates work to this subagent.",
+	"handoff_partner":    "source_entity hands off state to or coordinates a multi-step flow with this target.",
 }
 
 type Client struct {
@@ -103,7 +103,7 @@ func (c *Client) AnalyzeEntity(
 		"domain_tag": map[string]any{
 			"type":         "choice",
 			"instructions": "Classify the primary domain of source_entity.",
-			"criteria":     domainTagChoices,
+			"criteria":     domainTagCriteria,
 		},
 		"recommend_manual": map[string]any{
 			"type":         "noul",
@@ -123,7 +123,7 @@ func (c *Client) AnalyzeEntity(
 		questions["rel__"+key] = map[string]any{
 			"type":         "choice",
 			"instructions": fmt.Sprintf("Relationship from source_entity to candidate %s.", candidate.CanonicalName),
-			"criteria":     relationChoices,
+			"criteria":     relationCriteria,
 		}
 	}
 
@@ -193,11 +193,20 @@ func (c *Client) AnalyzeEntity(
 	totalInputTokens := pass1.inputTokens
 	totalCostUSD := pass1.costUSD
 
-	if len(groundingKeys) > 0 && len(input.Entity.Blocks) > 0 {
-		blockIDs := make([]string, 0, len(input.Entity.Blocks))
+	if len(groundingKeys) > 0 && len(input.Entity.Blocks) == 1 {
+		onlyBlock := input.Entity.Blocks[0]
+		for _, key := range groundingKeys {
+			edgeIndex := edgeIndexByKey[key]
+			edges[edgeIndex].BlockID = onlyBlock.ID
+			edges[edgeIndex].LineStart = onlyBlock.LineStart
+			edges[edgeIndex].LineEnd = onlyBlock.LineEnd
+			edges[edgeIndex].QuoteText = onlyBlock.Text
+		}
+	} else if len(groundingKeys) > 0 && len(input.Entity.Blocks) > 1 {
+		blockCriteria := make(map[string]string, len(input.Entity.Blocks))
 		blockByID := make(map[string]models.MarkdownBlock, len(input.Entity.Blocks))
 		for _, block := range input.Entity.Blocks {
-			blockIDs = append(blockIDs, block.ID)
+			blockCriteria[block.ID] = summarizeBlockCriterion(block)
 			blockByID[block.ID] = block
 		}
 
@@ -207,7 +216,7 @@ func (c *Client) AnalyzeEntity(
 			anchorQuestions["anchor__"+key] = map[string]any{
 				"type":         "choice",
 				"instructions": fmt.Sprintf("Select the document block ID that best grounds the relationship to %s.", target.CanonicalName),
-				"criteria":     blockIDs,
+				"criteria":     blockCriteria,
 			}
 		}
 
@@ -464,6 +473,26 @@ func parseDecisionResponseBody(rawBody []byte) (decisionResponse, error) {
 		costUSD:     costUSD,
 		rawJSON:     string(rawBody),
 	}, nil
+}
+
+func summarizeBlockCriterion(block models.MarkdownBlock) string {
+	const maxSnippetRunes = 140
+	snippet := strings.Join(strings.Fields(block.Text), " ")
+	runes := []rune(snippet)
+	if len(runes) > maxSnippetRunes {
+		snippet = string(runes[:maxSnippetRunes]) + "..."
+	}
+	heading := strings.TrimSpace(block.Heading)
+	switch {
+	case heading != "" && snippet != "":
+		return fmt.Sprintf("Lines %d-%d (%s): %s", block.LineStart, block.LineEnd, heading, snippet)
+	case snippet != "":
+		return fmt.Sprintf("Lines %d-%d: %s", block.LineStart, block.LineEnd, snippet)
+	case heading != "":
+		return fmt.Sprintf("Lines %d-%d (%s)", block.LineStart, block.LineEnd, heading)
+	default:
+		return fmt.Sprintf("Document block %s (lines %d-%d)", block.ID, block.LineStart, block.LineEnd)
+	}
 }
 
 func buildBlocksPayload(blocks []models.MarkdownBlock) []map[string]any {

@@ -1,7 +1,7 @@
 import type { FormEvent, JSX } from "react";
 import { useState } from "react";
 import type { JevProvider, JevSettingsIn, JevStatus } from "@/api/types";
-import { JEV_PROVIDERS } from "@/config/workbench.config";
+import { JEV_PROVIDER_DEFAULTS, JEV_PROVIDERS } from "@/config/workbench.config";
 import { JevSettingsFields } from "@/features/topbar/JevSettingsFields";
 import { ModalDialog } from "@/shared/components/ModalDialog";
 
@@ -12,6 +12,12 @@ interface JevSettingsModalProps {
   onSave: (payload: JevSettingsIn) => void;
   isSaving: boolean;
   errorMessage: string | null;
+}
+
+function getProviderDefaults(candidate: JevProvider): { model: string; baseUrl: string } {
+  return candidate === JEV_PROVIDERS.TYPESAFE
+    ? JEV_PROVIDER_DEFAULTS.typesafe
+    : JEV_PROVIDER_DEFAULTS.openrouter;
 }
 
 export function JevSettingsModal({
@@ -34,6 +40,25 @@ export function JevSettingsModal({
   const [autoAnalyzeOnScan, setAutoAnalyzeOnScan] = useState(
     status?.autoAnalyzeOnScan ?? false,
   );
+
+  const handleProviderChange = (nextProvider: JevProvider): void => {
+    const previousDefaults = getProviderDefaults(provider);
+    const nextDefaults = getProviderDefaults(nextProvider);
+    setProvider(nextProvider);
+    if (model.trim() === "" || model.trim() === previousDefaults.model) {
+      setModel(nextDefaults.model);
+    }
+    if (baseUrl.trim() === "" || baseUrl.trim() === previousDefaults.baseUrl) {
+      setBaseUrl(nextDefaults.baseUrl);
+    }
+  };
+
+  const handleApiKeyChange = (nextKey: string): void => {
+    setApiKey(nextKey);
+    if (nextKey.trim().startsWith("apikey_") && provider !== JEV_PROVIDERS.TYPESAFE) {
+      handleProviderChange(JEV_PROVIDERS.TYPESAFE);
+    }
+  };
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
@@ -61,9 +86,9 @@ export function JevSettingsModal({
 
         <JevSettingsFields
           provider={provider}
-          onProviderChange={setProvider}
+          onProviderChange={handleProviderChange}
           apiKey={apiKey}
-          onApiKeyChange={setApiKey}
+          onApiKeyChange={handleApiKeyChange}
           maskedKey={status.maskedKey}
           model={model}
           onModelChange={setModel}

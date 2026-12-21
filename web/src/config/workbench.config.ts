@@ -60,6 +60,17 @@ export const JEV_PROVIDERS = {
   TYPESAFE: "typesafe",
 } as const;
 
+export const JEV_PROVIDER_DEFAULTS = {
+  openrouter: {
+    model: "typesafe/jev-latest",
+    baseUrl: "https://openrouter.ai/api/alpha/decisions",
+  },
+  typesafe: {
+    model: "jev-latest",
+    baseUrl: "https://api.typesafe.ai/v1/systemone",
+  },
+} as const;
+
 export const CONTEXT_SECTIONS = {
   AUTO: "auto",
   MANUAL: "manual",
