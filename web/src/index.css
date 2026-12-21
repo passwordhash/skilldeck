@@ -106,6 +106,14 @@ body,
   background-color: var(--surface-hover);
 }
 
+.react-flow__minimap {
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  overflow: hidden;
+  background-color: var(--surface-elevated);
+  box-shadow: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

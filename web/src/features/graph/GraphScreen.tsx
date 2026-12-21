@@ -245,7 +245,13 @@ export function GraphScreen({
           >
             <Background gap={18} size={1} />
             <Controls />
-            <MiniMap pannable zoomable />
+            <MiniMap
+              pannable
+              zoomable
+              nodeColor="var(--surface-hover)"
+              nodeStrokeColor="var(--border-strong)"
+              maskColor="var(--surface-overlay)"
+            />
           </ReactFlow>
         )}
       </div>

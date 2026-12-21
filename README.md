@@ -11,6 +11,8 @@
 
 Локальный control plane для управления скиллами, промптами, субагентами и контекстным бюджетом AI-агентов (**Pi**, **Codex**, **Antigravity**)
 
+<img src="./assets/workbench_preview.png" alt="SkillDeck Workbench UI" width="900"/>
+
 ## 🛠️ Технологический стек
 
 **Сервер и CLI:** Golang 1.26, встроенный REST API, live-watcher на [fsnotify](https://github.com/fsnotify/fsnotify), статика через `go:embed`

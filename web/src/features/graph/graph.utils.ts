@@ -118,10 +118,17 @@ export async function layoutGraph(
         strokeDasharray: isJev ? "5 4" : undefined,
       },
       labelStyle: {
-        fill: "var(--foreground-muted)",
+        fill: "var(--foreground)",
         fontSize: 11,
         fontVariantNumeric: "tabular-nums",
       },
+      labelBgStyle: {
+        fill: "var(--surface-elevated)",
+        stroke: "var(--border-strong)",
+        strokeWidth: 1,
+      },
+      labelBgPadding: [5, 3],
+      labelBgBorderRadius: 4,
       data: { edge },
     };
   });
