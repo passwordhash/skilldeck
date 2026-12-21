@@ -344,9 +344,9 @@ func (s *stubCatalogService) ListBackups(_ context.Context) ([]models.BackupReco
 	return []models.BackupRecord{{ID: "b1"}}, nil
 }
 
-func (s *stubCatalogService) RestoreBackup(_ context.Context, backupID string) (models.BackupRecord, error) {
+func (s *stubCatalogService) RestoreBackup(_ context.Context, backupID string) (models.RestoreBackupOut, error) {
 	if s.err != nil {
-		return models.BackupRecord{}, s.err
+		return models.RestoreBackupOut{}, s.err
 	}
-	return models.BackupRecord{ID: backupID}, nil
+	return models.RestoreBackupOut{Record: models.BackupRecord{ID: backupID}}, nil
 }

@@ -6,7 +6,6 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
-	"net/url"
 	"path"
 	"strings"
 
@@ -76,9 +75,8 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetEntityContent(w http.ResponseWriter, r *http.Request) {
-	rawID := r.PathValue("id")
-	entityID, err := url.PathUnescape(rawID)
-	if err != nil || strings.TrimSpace(entityID) == "" {
+	entityID := strings.TrimSpace(r.PathValue("id"))
+	if entityID == "" {
 		writeError(w, http.StatusBadRequest, "invalid_input", "invalid entity id")
 		return
 	}
@@ -259,16 +257,23 @@ func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	backupID := r.PathValue("id")
-	record, err := s.service.RestoreBackup(r.Context(), backupID)
+	result, err := s.service.RestoreBackup(r.Context(), backupID)
 	if err != nil {
 		writeServiceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, record)
+	if result.PreRestoreBackup == nil {
+		writeJSON(w, http.StatusOK, struct {
+			Record           models.BackupRecord  `json:"record"`
+			PreRestoreBackup *models.BackupRecord `json:"preRestoreBackup"`
+		}{Record: result.Record})
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/api/") {
+	if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
 		writeError(w, http.StatusNotFound, "not_found", "api endpoint not found")
 		return
 	}
@@ -298,7 +303,14 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 func decodeJSON(w http.ResponseWriter, r *http.Request, target any) error {
 	limitedBody := http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	decoder := json.NewDecoder(limitedBody)
-	return decoder.Decode(target)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	if decoder.More() {
+		return errors.New("request body must contain a single JSON object")
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, statusCode int, payload any) {

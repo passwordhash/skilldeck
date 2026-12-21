@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/passwordhash/skilldeck/internal/catalog/models"
@@ -105,6 +106,9 @@ func (store *Store) ReplaceCatalogSnapshot(ctx context.Context, params ReplaceCa
 	}
 
 	for _, mount := range params.Mounts {
+		if strings.TrimSpace(mount.EntityID) == "" {
+			continue
+		}
 		if err := insertMountRow(ctx, tx, mount); err != nil {
 			return fmt.Errorf("ReplaceCatalogSnapshot: %w", err)
 		}
@@ -428,7 +432,7 @@ func insertMountRow(ctx context.Context, tx *sql.Tx, mount models.MountInstance)
 		mount.MountSHA256,
 	)
 	if err != nil {
-		return fmt.Errorf("insertMountRow: %s: %w", mount.ID, err)
+		return fmt.Errorf("insertMountRow: %s: entity_id=%q mount_path=%q: %w", mount.ID, mount.EntityID, mount.MountPath, err)
 	}
 	return nil
 }

@@ -652,21 +652,26 @@ func (a *PiAdapter) syncSkillPolicy(ctx context.Context, item SyncPolicyItem, sk
 	}
 	sharedMount := filepath.Join(a.homeDir, ".agents", "skills", item.Entity.CanonicalName)
 	piMount := filepath.Join(a.homeDir, ".pi", "agent", "skills", item.Entity.CanonicalName)
+	// sharedMount and canonicalDir name the same directory through a symlinked HOME: keep
+	// one entry, otherwise the pair never matches on the way back to auto or manual.
+	if sameRealPath(sharedMount, canonicalDir) {
+		sharedMount = canonicalDir
+	}
 	switch item.Mode {
 	case models.VisibilityModeOff:
 		skillsList = removeListEntry(skillsList, "+"+projectionPath)
 		skillsList = addUniqueListEntry(skillsList, "-"+canonicalDir)
-		if pathExists(sharedMount) {
+		if sharedMount != canonicalDir && pathExists(sharedMount) {
 			skillsList = addUniqueListEntry(skillsList, "-"+sharedMount)
 		}
 		if err := projectionManager.RemoveProjection(ctx, projectionPath); err != nil {
 			return nil, fmt.Errorf("syncSkillPolicy: %w", err)
 		}
-		if err := removeSymlinkIfPresent(piMount); err != nil {
+		if err := a.removeManagedPiSymlink(piMount); err != nil {
 			return nil, fmt.Errorf("syncSkillPolicy: %w", err)
 		}
 	case models.VisibilityModeManual:
-		if err := removeSymlinkIfPresent(piMount); err != nil {
+		if err := a.removeManagedPiSymlink(piMount); err != nil {
 			return nil, fmt.Errorf("syncSkillPolicy: %w", err)
 		}
 		skillsList = removeListEntry(skillsList, "-"+canonicalDir)
@@ -676,7 +681,7 @@ func (a *PiAdapter) syncSkillPolicy(ctx context.Context, item SyncPolicyItem, sk
 			return nil, fmt.Errorf("syncSkillPolicy: %w", err)
 		}
 		originalMount := canonicalDir
-		if pathExists(sharedMount) {
+		if sharedMount != canonicalDir && pathExists(sharedMount) {
 			originalMount = sharedMount
 		}
 		skillsList = addUniqueListEntry(skillsList, "-"+originalMount)
@@ -873,6 +878,16 @@ func toStringSlice(raw any) []string {
 	return result
 }
 
+// sameRealPath reports whether two paths resolve to the same existing file or directory.
+func sameRealPath(left, right string) bool {
+	leftResolved, leftErr := filepath.EvalSymlinks(left)
+	rightResolved, rightErr := filepath.EvalSymlinks(right)
+	if leftErr != nil || rightErr != nil {
+		return false
+	}
+	return filepath.Clean(leftResolved) == filepath.Clean(rightResolved)
+}
+
 func addUniqueListEntry(list []string, value string) []string {
 	for _, existing := range list {
 		if existing == value {
@@ -891,6 +906,31 @@ func removeListEntry(list []string, value string) []string {
 		result = append(result, existing)
 	}
 	return result
+}
+
+// removeManagedPiSymlink removes a pi symlink whose target lies inside SkillDeck-managed
+// territory (~/.agents/skills or ~/.pi/agent). A symlink pointing outside belongs to the
+// user's layout, or to the auto projection of an external skill: removing it would drop
+// the entity from the catalog with no way back from the UI, so it is kept and the
+// -canonicalDir exclusion written by syncSkillPolicy does the hiding instead.
+func (a *PiAdapter) removeManagedPiSymlink(piMount string) error {
+	info, err := os.Lstat(piMount)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return nil
+	}
+	target, err := os.Readlink(piMount)
+	if err != nil {
+		return fmt.Errorf("removeManagedPiSymlink: readlink %s: %w", piMount, err)
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(piMount), target)
+	}
+	agentsRoot := filepath.Join(a.homeDir, ".agents", "skills")
+	piRoot := filepath.Join(a.homeDir, ".pi", "agent")
+	if isUnderRoot(target, agentsRoot) || isUnderRoot(target, piRoot) {
+		return removeSymlinkIfPresent(piMount)
+	}
+	return nil
 }
 
 func removeSymlinkIfPresent(targetPath string) error {

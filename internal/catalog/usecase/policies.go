@@ -2,7 +2,10 @@ package usecase
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -29,6 +32,12 @@ func (u *CatalogUseCase) SetPolicy(ctx context.Context, input models.SetPolicyIn
 	if err := ctx.Err(); err != nil {
 		return models.SetPolicyOut{}, fmt.Errorf("SetPolicy: %w", err)
 	}
+	u.policyMutex.Lock()
+	defer u.policyMutex.Unlock()
+	return u.setPolicyLocked(ctx, input)
+}
+
+func (u *CatalogUseCase) setPolicyLocked(ctx context.Context, input models.SetPolicyIn) (models.SetPolicyOut, error) {
 	catalog, err := u.dependencies.Store.LoadCatalog(ctx)
 	if err != nil {
 		return models.SetPolicyOut{}, fmt.Errorf("SetPolicy: %w", err)
@@ -37,12 +46,9 @@ func (u *CatalogUseCase) SetPolicy(ctx context.Context, input models.SetPolicyIn
 	if err != nil {
 		return models.SetPolicyOut{}, fmt.Errorf("SetPolicy: %w", err)
 	}
-	if err := u.dependencies.Store.SavePolicy(ctx, rule); err != nil {
-		return models.SetPolicyOut{}, fmt.Errorf("SetPolicy: %w", err)
-	}
 
 	targets := []syncTarget{{harnessID: rule.HarnessID, projectRoot: rule.ProjectRoot}}
-	if err := u.syncHarnessTargets(ctx, catalog.Entities, targets); err != nil {
+	if err := u.commitPolicyRules(ctx, catalog.Entities, targets, []models.PolicyRule{rule}); err != nil {
 		return models.SetPolicyOut{}, fmt.Errorf("SetPolicy: %w", err)
 	}
 
@@ -60,6 +66,12 @@ func (u *CatalogUseCase) SetPoliciesBulk(ctx context.Context, input models.BulkP
 	if err := ctx.Err(); err != nil {
 		return models.BulkPolicyOut{}, fmt.Errorf("SetPoliciesBulk: %w", err)
 	}
+	u.policyMutex.Lock()
+	defer u.policyMutex.Unlock()
+	return u.setPoliciesBulkLocked(ctx, input)
+}
+
+func (u *CatalogUseCase) setPoliciesBulkLocked(ctx context.Context, input models.BulkPolicyIn) (models.BulkPolicyOut, error) {
 	if len(input.Items) == 0 {
 		return models.BulkPolicyOut{
 			UpdatedCount: 0,
@@ -72,7 +84,6 @@ func (u *CatalogUseCase) SetPoliciesBulk(ctx context.Context, input models.BulkP
 	}
 
 	rules := make([]models.PolicyRule, 0, len(input.Items))
-	targetSet := make(map[syncTarget]struct{}, len(input.Items))
 	targets := make([]syncTarget, 0, len(input.Items))
 	projectRootSet := make(map[string]struct{}, len(input.Items))
 	projectRoots := make([]string, 0, len(input.Items))
@@ -82,21 +93,14 @@ func (u *CatalogUseCase) SetPoliciesBulk(ctx context.Context, input models.BulkP
 			return models.BulkPolicyOut{}, fmt.Errorf("SetPoliciesBulk: %w", validationErr)
 		}
 		rules = append(rules, rule)
-		target := syncTarget{harnessID: rule.HarnessID, projectRoot: rule.ProjectRoot}
-		if _, seen := targetSet[target]; !seen {
-			targetSet[target] = struct{}{}
-			targets = append(targets, target)
-		}
+		targets = append(targets, syncTarget{harnessID: rule.HarnessID, projectRoot: rule.ProjectRoot})
 		if _, seenRoot := projectRootSet[rule.ProjectRoot]; !seenRoot {
 			projectRootSet[rule.ProjectRoot] = struct{}{}
 			projectRoots = append(projectRoots, rule.ProjectRoot)
 		}
 	}
 
-	if err := u.dependencies.Store.SavePoliciesBulk(ctx, rules); err != nil {
-		return models.BulkPolicyOut{}, fmt.Errorf("SetPoliciesBulk: %w", err)
-	}
-	if err := u.syncHarnessTargets(ctx, catalog.Entities, targets); err != nil {
+	if err := u.commitPolicyRules(ctx, catalog.Entities, targets, rules); err != nil {
 		return models.BulkPolicyOut{}, fmt.Errorf("SetPoliciesBulk: %w", err)
 	}
 
@@ -109,6 +113,91 @@ func (u *CatalogUseCase) SetPoliciesBulk(ctx context.Context, input models.BulkP
 		UpdatedCount: len(rules),
 		BrokenIssues: brokenIssues,
 	}, nil
+}
+
+// commitPolicyRules writes rules to the harness configs first and to the store second, so a
+// failed sync leaves both unchanged. If the store write fails after a successful sync, the
+// configs are re-synced from the previous rules.
+func (u *CatalogUseCase) commitPolicyRules(
+	ctx context.Context,
+	entities []models.Entity,
+	targets []syncTarget,
+	rules []models.PolicyRule,
+) error {
+	current, err := u.dependencies.Store.GetPolicies(ctx)
+	if err != nil {
+		return fmt.Errorf("commitPolicyRules: %w", err)
+	}
+	effective := upsertPolicies(current, rules)
+	targetList := dedupeSyncTargets(targets)
+	if err := u.syncHarnessTargets(ctx, entities, targetList, effective, nil); err != nil {
+		return fmt.Errorf("commitPolicyRules: %w", err)
+	}
+	if err := u.dependencies.Store.SavePoliciesBulk(ctx, rules); err != nil {
+		return fmt.Errorf("commitPolicyRules: %w", errors.Join(
+			err,
+			u.rollbackHarnessTargets(ctx, entities, targetList, current, nil),
+		))
+	}
+	return nil
+}
+
+// rollbackTimeout bounds a rollback that must run even when the caller's context is
+// already cancelled: until it succeeds the harness configs hold a rule the store rejected.
+const rollbackTimeout = 10 * time.Second
+
+// rollbackHarnessTargets restores the harness configs to the previous rules, treating
+// released rules as removed from every matched target. The caller's cancellation does not
+// stop it: a rolled-back store write must not leave half-applied configs behind.
+func (u *CatalogUseCase) rollbackHarnessTargets(
+	ctx context.Context,
+	entities []models.Entity,
+	targets []syncTarget,
+	previous []models.PolicyRule,
+	released []models.PolicyRule,
+) error {
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+	defer cancel()
+	if err := u.syncHarnessTargets(rollbackCtx, entities, targets, previous, released); err != nil {
+		return fmt.Errorf("rollback harness configs: %w", err)
+	}
+	return nil
+}
+
+func upsertPolicies(current []models.PolicyRule, rules []models.PolicyRule) []models.PolicyRule {
+	result := make([]models.PolicyRule, 0, len(current)+len(rules))
+	result = append(result, current...)
+	for _, rule := range rules {
+		replaced := false
+		for index := range result {
+			if samePolicyKey(result[index], rule) {
+				result[index] = rule
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			result = append(result, rule)
+		}
+	}
+	return result
+}
+
+func samePolicyKey(a models.PolicyRule, b models.PolicyRule) bool {
+	return a.EntityID == b.EntityID && a.HarnessID == b.HarnessID && a.Scope == b.Scope && a.ProjectRoot == b.ProjectRoot
+}
+
+func dedupeSyncTargets(targets []syncTarget) []syncTarget {
+	seen := make(map[syncTarget]struct{}, len(targets))
+	result := make([]syncTarget, 0, len(targets))
+	for _, target := range targets {
+		if _, exists := seen[target]; exists {
+			continue
+		}
+		seen[target] = struct{}{}
+		result = append(result, target)
+	}
+	return result
 }
 
 func (u *CatalogUseCase) ListProfiles(ctx context.Context) ([]models.Profile, error) {
@@ -126,9 +215,20 @@ func (u *CatalogUseCase) CreateProfile(ctx context.Context, input models.CreateP
 	if err := ctx.Err(); err != nil {
 		return models.Profile{}, fmt.Errorf("CreateProfile: %w", err)
 	}
+	u.policyMutex.Lock()
+	defer u.policyMutex.Unlock()
+
 	name := strings.TrimSpace(input.Name)
 	if name == "" {
 		return models.Profile{}, fmt.Errorf("CreateProfile: %w: name is required", models.ErrInvalidInput)
+	}
+	projectRoot := strings.TrimSpace(input.ProjectRoot)
+	if projectRoot != "" {
+		resolved, resolveErr := resolveProjectRoot(projectRoot)
+		if resolveErr != nil {
+			return models.Profile{}, fmt.Errorf("CreateProfile: %w", resolveErr)
+		}
+		projectRoot = resolved
 	}
 
 	catalog, err := u.dependencies.Store.LoadCatalog(ctx)
@@ -147,7 +247,13 @@ func (u *CatalogUseCase) CreateProfile(ctx context.Context, input models.CreateP
 
 	entries := make([]models.ProfileEntry, 0, len(policies))
 	for _, policy := range policies {
-		if input.ProjectRoot != "" && policy.ProjectRoot != "" && policy.ProjectRoot != input.ProjectRoot {
+		// A project profile holds the rules of that project only; a global profile holds all rules.
+		if projectRoot != "" && policy.ProjectRoot != projectRoot {
+			continue
+		}
+		// Auto means "no explicit visibility decision": a preset records the manual/off
+		// overrides only, so it stays applicable after unrelated project rules appear.
+		if policy.DesiredMode == models.VisibilityModeAuto {
 			continue
 		}
 		entity, exists := entityByID[policy.EntityID]
@@ -169,6 +275,7 @@ func (u *CatalogUseCase) CreateProfile(ctx context.Context, input models.CreateP
 		ID:          uuid.NewString(),
 		Name:        name,
 		Description: strings.TrimSpace(input.Description),
+		ProjectRoot: projectRoot,
 		Entries:     entries,
 		CreatedAt:   now,
 		UpdatedAt:   now,
@@ -179,10 +286,16 @@ func (u *CatalogUseCase) CreateProfile(ctx context.Context, input models.CreateP
 	return profile, nil
 }
 
+// ApplyProfile restores the snapshot of explicit rules stored in the profile. Rules of the
+// profile are upserted. Explicit rules that are not in the profile are deleted: for a
+// project profile only rules with the same projectRoot, for a global profile every rule.
 func (u *CatalogUseCase) ApplyProfile(ctx context.Context, profileID string) (models.CatalogSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return models.CatalogSnapshot{}, fmt.Errorf("ApplyProfile: %w", err)
 	}
+	u.policyMutex.Lock()
+	defer u.policyMutex.Unlock()
+
 	profiles, err := u.dependencies.Store.GetProfiles(ctx)
 	if err != nil {
 		return models.CatalogSnapshot{}, fmt.Errorf("ApplyProfile: %w", err)
@@ -191,8 +304,23 @@ func (u *CatalogUseCase) ApplyProfile(ctx context.Context, profileID string) (mo
 	if err != nil {
 		return models.CatalogSnapshot{}, fmt.Errorf("ApplyProfile: %w", err)
 	}
+	projectRoot := profileProjectRoot(profile)
+
+	// A legacy profile stored before the projectRoot field existed is ambiguous when its
+	// entries span projects: applying it as a global profile would delete unrelated rules.
+	if profile.ProjectRoot == "" && projectRoot == "" && len(profile.Entries) > 0 {
+		for _, entry := range profile.Entries {
+			if entry.ProjectRoot != "" {
+				return models.CatalogSnapshot{}, fmt.Errorf("%w: profile %q mixes project entries without a stored project root", models.ErrInvalidInput, profile.Name)
+			}
+		}
+	}
 
 	catalog, err := u.dependencies.Store.LoadCatalog(ctx)
+	if err != nil {
+		return models.CatalogSnapshot{}, fmt.Errorf("ApplyProfile: %w", err)
+	}
+	current, err := u.dependencies.Store.GetPolicies(ctx)
 	if err != nil {
 		return models.CatalogSnapshot{}, fmt.Errorf("ApplyProfile: %w", err)
 	}
@@ -200,7 +328,6 @@ func (u *CatalogUseCase) ApplyProfile(ctx context.Context, profileID string) (mo
 	entityIndex := buildProfileEntityIndex(catalog.Entities)
 	now := time.Now().UTC()
 	rules := make([]models.PolicyRule, 0, len(profile.Entries))
-	targetSet := make(map[syncTarget]struct{})
 	targets := make([]syncTarget, 0)
 
 	for _, entry := range profile.Entries {
@@ -216,20 +343,44 @@ func (u *CatalogUseCase) ApplyProfile(ctx context.Context, profileID string) (mo
 			DesiredMode: entry.Mode,
 			UpdatedAt:   now,
 		})
-		target := syncTarget{harnessID: entry.HarnessID, projectRoot: entry.ProjectRoot}
-		if _, seen := targetSet[target]; !seen {
-			targetSet[target] = struct{}{}
-			targets = append(targets, target)
-		}
+		targets = append(targets, syncTarget{harnessID: entry.HarnessID, projectRoot: entry.ProjectRoot})
 	}
 
-	if len(rules) > 0 {
-		if err := u.dependencies.Store.SavePoliciesBulk(ctx, rules); err != nil {
-			return models.CatalogSnapshot{}, fmt.Errorf("ApplyProfile: %w", err)
+	effective := make([]models.PolicyRule, 0, len(current)+len(rules))
+	released := make([]models.PolicyRule, 0)
+	for _, rule := range current {
+		if !profileReplacesRule(projectRoot, rule) {
+			effective = append(effective, rule)
+			continue
 		}
-		if err := u.syncHarnessTargets(ctx, catalog.Entities, targets); err != nil {
-			return models.CatalogSnapshot{}, fmt.Errorf("ApplyProfile: %w", err)
-		}
+		released = append(released, rule)
+		targets = append(targets, syncTarget{harnessID: rule.HarnessID, projectRoot: rule.ProjectRoot})
+	}
+	effective = upsertPolicies(effective, rules)
+	// Rules the profile replaces (or deletes) must still reach their harness configs: a
+	// preset with no entries contributes no targets of its own, but its stale config
+	// entries still need cleanup.
+	for _, rule := range current {
+		targets = append(targets, syncTarget{harnessID: rule.HarnessID, projectRoot: rule.ProjectRoot})
+	}
+	targetList := dedupeSyncTargets(targets)
+
+	if err := u.syncHarnessTargets(ctx, catalog.Entities, targetList, effective, released); err != nil {
+		return models.CatalogSnapshot{}, fmt.Errorf("ApplyProfile: %w", err)
+	}
+
+	selection := sqlite.PolicySelection{All: projectRoot == ""}
+	if projectRoot != "" {
+		selection = sqlite.PolicySelection{Scope: models.PolicyScopeProject, ProjectRoot: projectRoot}
+	}
+	removed, err := u.dependencies.Store.ReplacePolicies(ctx, selection, rules)
+	if err != nil {
+		err = fmt.Errorf("ApplyProfile: %w", errors.Join(
+			err,
+			u.rollbackHarnessTargets(ctx, catalog.Entities, targetList, current, released),
+			u.restoreDeletedPolicies(ctx, removed),
+		))
+		return models.CatalogSnapshot{}, err
 	}
 
 	snapshot, err := u.buildSnapshot(ctx, "")
@@ -237,6 +388,72 @@ func (u *CatalogUseCase) ApplyProfile(ctx context.Context, profileID string) (mo
 		return models.CatalogSnapshot{}, fmt.Errorf("ApplyProfile: %w", err)
 	}
 	return snapshot, nil
+}
+
+// profileProjectRoot returns the project root of a profile. Profiles saved before the field
+// existed get it derived from their entries.
+func profileProjectRoot(profile models.Profile) string {
+	if profile.ProjectRoot != "" {
+		return profile.ProjectRoot
+	}
+	derived := ""
+	for _, entry := range profile.Entries {
+		if entry.ProjectRoot == "" || (derived != "" && derived != entry.ProjectRoot) {
+			return ""
+		}
+		derived = entry.ProjectRoot
+	}
+	return derived
+}
+
+// profileReplacesRule reports whether ApplyProfile deletes the stored rule before upserting
+// the profile rules.
+func profileReplacesRule(projectRoot string, rule models.PolicyRule) bool {
+	if projectRoot == "" {
+		return true
+	}
+	return rule.Scope == models.PolicyScopeProject && rule.ProjectRoot == projectRoot
+}
+
+// restoreDeletedPolicies puts back the rules a failed ApplyProfile removed from the store,
+// after the harness configs were rolled back. A nil result means the store matches the
+// rules again. Re-upserting is idempotent, so a partially filled removed list from a rolled
+// back transaction is safe.
+func (u *CatalogUseCase) restoreDeletedPolicies(ctx context.Context, removed []models.PolicyRule) error {
+	if len(removed) == 0 {
+		return nil
+	}
+	if err := u.dependencies.Store.SavePoliciesBulk(ctx, removed); err != nil {
+		return fmt.Errorf("restore deleted policies: %w", err)
+	}
+	return nil
+}
+
+// SyncPoliciesFromStore writes the stored policies to the harness configs of every
+// (harness, projectRoot) pair that has a rule. Callers use it once at startup.
+func (u *CatalogUseCase) SyncPoliciesFromStore(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("SyncPoliciesFromStore: %w", err)
+	}
+	u.policyMutex.Lock()
+	defer u.policyMutex.Unlock()
+
+	catalog, err := u.dependencies.Store.LoadCatalog(ctx)
+	if err != nil {
+		return fmt.Errorf("SyncPoliciesFromStore: %w", err)
+	}
+	policies, err := u.dependencies.Store.GetPolicies(ctx)
+	if err != nil {
+		return fmt.Errorf("SyncPoliciesFromStore: %w", err)
+	}
+	targets := make([]syncTarget, 0, len(policies))
+	for _, rule := range policies {
+		targets = append(targets, syncTarget{harnessID: rule.HarnessID, projectRoot: rule.ProjectRoot})
+	}
+	if err := u.syncHarnessTargets(ctx, catalog.Entities, dedupeSyncTargets(targets), policies, nil); err != nil {
+		return fmt.Errorf("SyncPoliciesFromStore: %w", err)
+	}
+	return nil
 }
 
 func (u *CatalogUseCase) DeleteProfile(ctx context.Context, profileID string) error {
@@ -277,27 +494,60 @@ func (u *CatalogUseCase) validatePolicyInput(entities []models.Entity, input mod
 			return models.PolicyRule{}, fmt.Errorf("validatePolicyInput: %w", models.ErrUnsupportedMode)
 		}
 	}
+	projectRoot, err := normalizePolicyProjectRoot(scope, input.ProjectRoot)
+	if err != nil {
+		return models.PolicyRule{}, fmt.Errorf("validatePolicyInput: %w", err)
+	}
 	return models.PolicyRule{
 		EntityID:    entity.ID,
 		HarnessID:   input.HarnessID,
 		Scope:       scope,
-		ProjectRoot: input.ProjectRoot,
+		ProjectRoot: projectRoot,
 		DesiredMode: mode,
 		UpdatedAt:   time.Now().UTC(),
 	}, nil
+}
+
+// normalizePolicyProjectRoot enforces scope/projectRoot consistency: project scope requires
+// an existing directory and global scope always stores an empty projectRoot.
+func normalizePolicyProjectRoot(scope models.PolicyScope, projectRoot string) (string, error) {
+	if scope == models.PolicyScopeGlobal {
+		return "", nil
+	}
+	if strings.TrimSpace(projectRoot) == "" {
+		return "", fmt.Errorf("%w: projectRoot is required for scope=project", models.ErrInvalidInput)
+	}
+	resolved, err := resolveProjectRoot(projectRoot)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", models.ErrInvalidInput, err)
+	}
+	return resolved, nil
+}
+
+// resolveProjectRoot returns projectRoot as an absolute, cleaned path of an existing directory.
+func resolveProjectRoot(projectRoot string) (string, error) {
+	trimmed := strings.TrimSpace(projectRoot)
+	absolute, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("resolve project root %q: %w", trimmed, err)
+	}
+	absolute = filepath.Clean(absolute)
+	info, err := os.Stat(absolute)
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("project root %q is not an existing directory", absolute)
+	}
+	return absolute, nil
 }
 
 func (u *CatalogUseCase) syncHarnessTargets(
 	ctx context.Context,
 	entities []models.Entity,
 	targets []syncTarget,
+	policies []models.PolicyRule,
+	released []models.PolicyRule,
 ) error {
 	if u.dependencies.Registry == nil || len(targets) == 0 {
 		return nil
-	}
-	policies, err := u.dependencies.Store.GetPolicies(ctx)
-	if err != nil {
-		return fmt.Errorf("syncHarnessTargets: %w", err)
 	}
 	entityByID := make(map[string]models.Entity, len(entities))
 	for _, entity := range entities {
@@ -326,6 +576,35 @@ func (u *CatalogUseCase) syncHarnessTargets(
 				Scope:       policy.Scope,
 				ProjectRoot: policy.ProjectRoot,
 				Mode:        policy.DesiredMode,
+			})
+		}
+		// A rule that no longer exists must also leave the config. Adapters only change what
+		// an item tells them, so released rules are sent once more with mode auto.
+		applied := make(map[string]struct{}, len(items))
+		for _, item := range items {
+			applied[item.Entity.ID+"|"+string(item.Scope)+"|"+item.ProjectRoot] = struct{}{}
+		}
+		for _, policy := range released {
+			if policy.HarnessID != target.harnessID || !matchesSyncTargetScope(policy, target.projectRoot) {
+				continue
+			}
+			entity, exists := entityByID[policy.EntityID]
+			if !exists {
+				continue
+			}
+			// A released rule replaced by a rule with the same key must not be re-sent as
+			// auto: the replacement item already carries the new mode, and a trailing auto
+			// item would erase it from the config.
+			key := policy.EntityID + "|" + string(policy.Scope) + "|" + policy.ProjectRoot
+			if _, duplicate := applied[key]; duplicate {
+				continue
+			}
+			applied[key] = struct{}{}
+			items = append(items, harnesses.SyncPolicyItem{
+				Entity:      entity,
+				Scope:       policy.Scope,
+				ProjectRoot: policy.ProjectRoot,
+				Mode:        models.VisibilityModeAuto,
 			})
 		}
 		syncErr := adapter.SyncPolicies(ctx, harnesses.SyncPoliciesParams{

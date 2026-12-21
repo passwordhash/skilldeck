@@ -91,7 +91,7 @@ func TestScannerScanSymlinkCollapseSplitBrainAndAnomalies(t *testing.T) {
 			},
 		},
 		{
-			name: "anomalies capture broken symlink, missing SKILL.md, nested pack, and name mismatch",
+			name: "anomalies capture broken symlink, missing SKILL.md and nested pack",
 			check: func(t *testing.T) {
 				foundKinds := make(map[models.IssueKind]bool)
 				for _, issue := range result.Anomalies {
@@ -101,11 +101,27 @@ func TestScannerScanSymlinkCollapseSplitBrainAndAnomalies(t *testing.T) {
 					models.IssueBrokenSymlink,
 					models.IssueMissingSkillMD,
 					models.IssueNestedSkillPack,
-					models.IssueNameMismatch,
 				}
 				for _, kind := range required {
 					if !foundKinds[kind] {
 						t.Fatalf("missing expected anomaly kind %q (got %+v)", kind, result.Anomalies)
+					}
+				}
+			},
+		},
+		{
+			name: "frontmatter name mismatch is not a scanner anomaly",
+			check: func(t *testing.T) {
+				entity, ok := entityByName["mismatch-dir"]
+				if !ok {
+					t.Fatalf("missing mismatch-dir entity")
+				}
+				if entity.Frontmatter.Name != "different-name" {
+					t.Fatalf("expected parsed frontmatter name, got %q", entity.Frontmatter.Name)
+				}
+				for _, issue := range result.Anomalies {
+					if issue.Kind == models.IssueNameMismatch {
+						t.Fatalf("doctor derives name_mismatch from the entity; scanner must not duplicate it, got %+v", issue)
 					}
 				}
 			},

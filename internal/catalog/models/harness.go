@@ -66,6 +66,13 @@ type PolicyRule struct {
 	UpdatedAt   time.Time      `json:"updatedAt"`
 }
 
+// RestoreBackupOut is the result of a backup restore: the restored record and, when the
+// original path existed before the restore, the snapshot of that state taken first.
+type RestoreBackupOut struct {
+	Record           BackupRecord  `json:"record"`
+	PreRestoreBackup *BackupRecord `json:"preRestoreBackup"`
+}
+
 type CompatibilityStatus string
 
 const (

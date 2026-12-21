@@ -20,6 +20,7 @@ type CatalogStore interface {
 	GetPolicies(ctx context.Context) ([]models.PolicyRule, error)
 	SavePolicy(ctx context.Context, rule models.PolicyRule) error
 	SavePoliciesBulk(ctx context.Context, rules []models.PolicyRule) error
+	ReplacePolicies(ctx context.Context, selection sqlite.PolicySelection, rules []models.PolicyRule) ([]models.PolicyRule, error)
 	GetEdgeOverrides(ctx context.Context) ([]models.EdgeOverride, error)
 	SaveEdgeOverride(ctx context.Context, override models.EdgeOverride) error
 	GetProfiles(ctx context.Context) ([]models.Profile, error)

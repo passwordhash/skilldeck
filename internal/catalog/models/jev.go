@@ -26,8 +26,8 @@ type JevConfig struct {
 	APIKey            string      `json:"apiKey"`
 	MaskedKey         string      `json:"maskedKey"`
 	Model             string      `json:"model"`
-	AutoAnalyzeOnScan bool        `json:"autoAnalyzeOnScan"`
 	BaseURL           string      `json:"baseUrl"`
+	AutoAnalyzeOnScan bool        `json:"autoAnalyzeOnScan"`
 }
 
 type JevStatus struct {
@@ -35,6 +35,7 @@ type JevStatus struct {
 	Provider          JevProvider `json:"provider"`
 	MaskedKey         string      `json:"maskedKey"`
 	Model             string      `json:"model"`
+	BaseURL           string      `json:"baseUrl"`
 	AutoAnalyzeOnScan bool        `json:"autoAnalyzeOnScan"`
 	CachedCount       int         `json:"cachedCount"`
 	UnindexedCount    int         `json:"unindexedCount"`

@@ -779,8 +779,16 @@ func TestPiAdapterTransitionsAndProjectScope(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SyncPolicies manual+project failed: %v", err)
 	}
-	if _, err := os.Lstat(piMount); !os.IsNotExist(err) {
-		t.Fatalf("expected stale symlink %s to be removed on auto->manual", piMount)
+	// The pi symlink of an external skill survives auto->manual: it belongs to the user's
+	// layout (or the auto projection), and the -canonicalDir exclusion written into
+	// settings.json is what hides the skill. Removing it would drop the entity from the
+	// catalog with no way back from the UI.
+	if info, statErr := os.Lstat(piMount); statErr != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected external skill symlink %s to be kept on auto->manual", piMount)
+	}
+	state = adapter.loadSettingsState("")
+	if !state.excludedPaths[filepath.Clean(externalSkill)] {
+		t.Fatalf("expected the external skill canonical dir to be excluded in settings.json on manual, got %v", state.excludedPaths)
 	}
 	projectSettingsPath := filepath.Join(projectRoot, ".pi", "settings.json")
 	if !pathExists(projectSettingsPath) {

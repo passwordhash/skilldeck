@@ -666,52 +666,115 @@ func buildMountFromPath(params mountBuildParams) models.MountInstance {
 	}
 }
 
-func buildEntitiesAndResolve(accumulator *scanAccumulator) resolvedEntitiesResult {
-	byRealPath := make(map[string]*models.Entity)
-	entityOrder := make([]string, 0)
+type entityKey struct {
+	kind        models.EntityKind
+	name        string
+	projectRoot string
+}
 
-	for _, mount := range accumulator.mounts {
+type entityGroup struct {
+	entity            models.Entity
+	canonicalPriority int
+	sourceKind        models.SourceKind
+}
+
+// buildEntitiesAndResolve groups mounts into entities. Skills are keyed by
+// (CanonicalName, ProjectRoot), so exactly one entity exists per skill and every physical or
+// symlinked copy of it is a mount of that entity. Other kinds are keyed by document path, so
+// same-named context documents in different locations stay separate entities. The canonical
+// document of a skill mount whose RealPath is a directory is <RealPath>/SKILL.md: scanner
+// mounts and adapter mounts of one skill resolve to the same entity. A skill mount without a
+// document and a broken mount without an entity are dropped from the result; the
+// missing_skill_md and broken_symlink anomalies already report them.
+func buildEntitiesAndResolve(accumulator *scanAccumulator) resolvedEntitiesResult {
+	groups := make(map[string]*entityGroup)
+	groupOrder := make([]string, 0)
+
+	for index := range accumulator.mounts {
+		mount := &accumulator.mounts[index]
 		if mount.IsBroken {
 			continue
 		}
-		realPath := mount.RealPath
-		if realPath == "" {
+		if mount.RealPath == "" {
 			resolved, err := filepath.EvalSymlinks(mount.MountPath)
 			if err == nil {
-				realPath = filepath.Clean(resolved)
+				mount.RealPath = filepath.Clean(resolved)
 			} else {
-				realPath = filepath.Clean(mount.MountPath)
+				mount.RealPath = filepath.Clean(mount.MountPath)
 			}
-			mount.RealPath = realPath
 		}
+		documentPath := resolveMountDocument(*mount)
 
-		entity, exists := byRealPath[realPath]
+		if mount.EntityKind == models.EntityKindSkill && documentPath == mount.RealPath && dirExists(documentPath) {
+			continue
+		}
+		key := entityKey{kind: mount.EntityKind, projectRoot: mount.ProjectRoot}
+		if mount.EntityKind == models.EntityKindSkill {
+			key.name = mount.CanonicalName
+			if key.name == "" {
+				key.name = deriveSlugFromPath(documentPath, mount.EntityKind)
+				mount.CanonicalName = key.name
+			}
+		} else {
+			key.name = documentPath
+		}
+		group, exists := groups[mountKey(key)]
 		if !exists {
-			created := createEntityFromMount(accumulator, mount)
-			byRealPath[realPath] = &created
-			entityOrder = append(entityOrder, realPath)
-			entity = &created
+			source := classifySourceForPath(accumulator, documentPath, mount.ProjectRoot)
+			accumulator.registerSource(source)
+			group = &entityGroup{
+				entity:            createEntityFromMount(accumulator, *mount, documentPath, source),
+				canonicalPriority: sourcePriority(source.Kind),
+				sourceKind:        source.Kind,
+			}
+			groups[mountKey(key)] = group
+			groupOrder = append(groupOrder, mountKey(key))
+		} else if priority := sourcePriority(classifySourceForPath(accumulator, documentPath, mount.ProjectRoot).Kind); priority < group.canonicalPriority {
+			source := classifySourceForPath(accumulator, documentPath, mount.ProjectRoot)
+			accumulator.registerSource(source)
+			rebuilt := createEntityFromMount(accumulator, *mount, documentPath, source)
+			rebuilt.Mounts = group.entity.Mounts
+			rebuilt.WorktreeDeltas = group.entity.WorktreeDeltas
+			for mountIndex := range rebuilt.Mounts {
+				rebuilt.Mounts[mountIndex].EntityID = rebuilt.ID
+			}
+			group.entity = rebuilt
+			group.canonicalPriority = priority
+			group.sourceKind = source.Kind
 		}
-		attachMatchingWorktreeDeltas(accumulator, entity, mount)
-		mount.EntityID = entity.ID
-		entity.Mounts = append(entity.Mounts, mount)
+
+		attachMatchingWorktreeDeltas(accumulator, &group.entity, *mount)
+		mount.EntityID = group.entity.ID
+		group.entity.Mounts = append(group.entity.Mounts, *mount)
 	}
 
-	entities := make([]models.Entity, 0, len(entityOrder))
-	for _, realPath := range entityOrder {
-		entities = append(entities, *byRealPath[realPath])
+	for index := range accumulator.mounts {
+		mount := &accumulator.mounts[index]
+		if !mount.IsBroken {
+			continue
+		}
+		key := entityKey{kind: mount.EntityKind, name: mount.CanonicalName, projectRoot: mount.ProjectRoot}
+		if mount.EntityKind != models.EntityKindSkill {
+			continue
+		}
+		group, exists := groups[mountKey(key)]
+		if !exists {
+			continue
+		}
+		mount.EntityID = group.entity.ID
+		group.entity.Mounts = append(group.entity.Mounts, *mount)
 	}
 
-	entities = mergeSplitBrainGlobalSkills(accumulator, entities)
+	entities := make([]models.Entity, 0, len(groupOrder))
+	for _, key := range groupOrder {
+		entity := groups[key].entity
+		entity.HasDrift = hasPhysicalDrift(entity.Mounts)
+		entities = append(entities, entity)
+	}
 
 	allMounts := make([]models.MountInstance, 0, len(accumulator.mounts))
 	for _, entity := range entities {
 		allMounts = append(allMounts, entity.Mounts...)
-	}
-	for _, mount := range accumulator.mounts {
-		if mount.IsBroken {
-			allMounts = append(allMounts, mount)
-		}
 	}
 
 	sort.SliceStable(entities, func(i int, j int) bool {
@@ -728,6 +791,56 @@ func buildEntitiesAndResolve(accumulator *scanAccumulator) resolvedEntitiesResul
 		entities: entities,
 		mounts:   allMounts,
 	}
+}
+
+func mountKey(key entityKey) string {
+	return string(key.kind) + "\x00" + key.name + "\x00" + key.projectRoot
+}
+
+// resolveMountDocument returns the path of the document that backs a mount. Skill mounts
+// whose real path is a directory are backed by <dir>/SKILL.md when that file exists.
+func resolveMountDocument(mount models.MountInstance) string {
+	documentPath := filepath.Clean(mount.RealPath)
+	if mount.EntityKind != models.EntityKindSkill {
+		return documentPath
+	}
+	info, err := os.Stat(documentPath)
+	if err != nil || !info.IsDir() {
+		return documentPath
+	}
+	skillFile := filepath.Join(documentPath, "SKILL.md")
+	if fileExists(skillFile) {
+		return skillFile
+	}
+	return documentPath
+}
+
+// sourcePriority orders candidate canonical documents: git-tracked copies first, then the
+// shared ~/.agents/skills root, then everything else.
+func sourcePriority(kind models.SourceKind) int {
+	switch kind {
+	case models.SourceKindGitRepo:
+		return 0
+	case models.SourceKindSharedGlobal:
+		return 1
+	default:
+		return 2
+	}
+}
+
+// hasPhysicalDrift reports whether several physical (non-symlink) mounts of one entity
+// carry different content.
+func hasPhysicalDrift(mounts []models.MountInstance) bool {
+	hashes := make(map[string]struct{})
+	physicalCount := 0
+	for _, mount := range mounts {
+		if mount.IsSymlink || mount.IsBroken || mount.MountSHA256 == "" {
+			continue
+		}
+		physicalCount++
+		hashes[mount.MountSHA256] = struct{}{}
+	}
+	return physicalCount > 1 && len(hashes) > 1
 }
 
 func attachMatchingWorktreeDeltas(accumulator *scanAccumulator, entity *models.Entity, mount models.MountInstance) {
@@ -760,11 +873,14 @@ func attachMatchingWorktreeDeltas(accumulator *scanAccumulator, entity *models.E
 	}
 }
 
-func createEntityFromMount(accumulator *scanAccumulator, mount models.MountInstance) models.Entity {
-	source := classifySourceForPath(accumulator, mount.RealPath, mount.ProjectRoot)
-	accumulator.registerSource(source)
+func createEntityFromMount(
+	accumulator *scanAccumulator,
+	mount models.MountInstance,
+	documentPath string,
+	source models.SourceRoot,
+) models.Entity {
 
-	rawBytes, readErr := os.ReadFile(mount.RealPath)
+	rawBytes, readErr := os.ReadFile(documentPath)
 	rawContent := ""
 	contentSHA := mount.MountSHA256
 	updatedAt := time.Now().UTC()
@@ -773,108 +889,41 @@ func createEntityFromMount(accumulator *scanAccumulator, mount models.MountInsta
 		sum := sha256.Sum256(rawBytes)
 		contentSHA = hex.EncodeToString(sum[:])
 	}
-	if statInfo, statErr := os.Stat(mount.RealPath); statErr == nil {
+	if statInfo, statErr := os.Stat(documentPath); statErr == nil {
 		updatedAt = statInfo.ModTime().UTC()
 	}
 
 	parsed, _ := accumulator.parser(mount.EntityKind, rawContent)
-	frontmatter := parsed.Frontmatter
-	body := parsed.Body
-	blocks := parsed.Blocks
 
 	canonicalName := mount.CanonicalName
 	if canonicalName == "" {
-		canonicalName = deriveSlugFromPath(mount.RealPath, mount.EntityKind)
+		canonicalName = deriveSlugFromPath(documentPath, mount.EntityKind)
 	}
 	displayName := canonicalName
-	if frontmatter.Name != "" {
-		displayName = frontmatter.Name
-		if mount.EntityKind == models.EntityKindSkill && frontmatter.Name != canonicalName {
-			accumulator.addAnomaly(models.DoctorIssue{
-				ID:            "issue:name-mismatch:" + shortHash(mount.RealPath),
-				Kind:          models.IssueNameMismatch,
-				Severity:      models.IssueSeverityWarning,
-				Title:         fmt.Sprintf("Name mismatch: %s vs %s", canonicalName, frontmatter.Name),
-				Detail:        fmt.Sprintf("Directory slug %q does not match frontmatter name %q", canonicalName, frontmatter.Name),
-				EntityName:    canonicalName,
-				HarnessID:     mount.HarnessID,
-				TargetPath:    mount.MountPath,
-				CanonicalPath: mount.RealPath,
-			})
-		}
+	if parsed.Frontmatter.Name != "" {
+		displayName = parsed.Frontmatter.Name
 	}
 
-	entityID := fmt.Sprintf("entity:%s:%s", mount.EntityKind, shortHash(mount.RealPath))
+	entityID := fmt.Sprintf("entity:%s:%s", mount.EntityKind, shortHash(documentPath))
 
 	return models.Entity{
 		ID:            entityID,
 		Kind:          mount.EntityKind,
 		CanonicalName: canonicalName,
 		DisplayName:   displayName,
-		CanonicalPath: mount.RealPath,
+		CanonicalPath: documentPath,
 		SourceID:      source.ID,
 		SourceLabel:   source.Label,
 		ProjectRoot:   mount.ProjectRoot,
 		ContentSHA256: contentSHA,
-		Description:   frontmatter.Description,
-		Frontmatter:   frontmatter,
-		Blocks:        blocks,
-		BodyTokens:    domain.EstimateTokens(body),
-		DescTokens:    domain.EstimateTokens(frontmatter.Description),
+		Description:   parsed.Frontmatter.Description,
+		Frontmatter:   parsed.Frontmatter,
+		Blocks:        parsed.Blocks,
+		BodyTokens:    domain.EstimateTokens(parsed.Body),
+		DescTokens:    domain.EstimateTokens(parsed.Frontmatter.Description),
 		IsBuiltin:     mount.IsBuiltin,
 		UpdatedAt:     updatedAt,
 	}
-}
-
-func mergeSplitBrainGlobalSkills(accumulator *scanAccumulator, entities []models.Entity) []models.Entity {
-	sharedPrefix := filepath.Clean(filepath.Join(accumulator.homeDir, ".agents", "skills")) + string(filepath.Separator)
-
-	gitSkillByName := make(map[string]int)
-	for index, entity := range entities {
-		if entity.Kind != models.EntityKindSkill || entity.ProjectRoot != "" {
-			continue
-		}
-		source, exists := accumulator.sources[entity.SourceID]
-		if exists && source.Kind == models.SourceKindGitRepo {
-			gitSkillByName[entity.CanonicalName] = index
-		}
-	}
-
-	mergedIndices := make(map[int]struct{})
-	for index, entity := range entities {
-		if entity.Kind != models.EntityKindSkill || entity.ProjectRoot != "" {
-			continue
-		}
-		if !strings.HasPrefix(entity.CanonicalPath, sharedPrefix) {
-			continue
-		}
-		gitIndex, hasGit := gitSkillByName[entity.CanonicalName]
-		if !hasGit || gitIndex == index {
-			continue
-		}
-
-		canonical := &entities[gitIndex]
-		for _, mount := range entity.Mounts {
-			mount.EntityID = canonical.ID
-			canonical.Mounts = append(canonical.Mounts, mount)
-		}
-		if canonical.ContentSHA256 != entity.ContentSHA256 {
-			canonical.HasDrift = true
-		}
-		mergedIndices[index] = struct{}{}
-	}
-
-	if len(mergedIndices) == 0 {
-		return entities
-	}
-	filtered := make([]models.Entity, 0, len(entities)-len(mergedIndices))
-	for index, entity := range entities {
-		if _, merged := mergedIndices[index]; merged {
-			continue
-		}
-		filtered = append(filtered, entity)
-	}
-	return filtered
 }
 
 func classifySourceForPath(accumulator *scanAccumulator, realPath string, projectRoot string) models.SourceRoot {
