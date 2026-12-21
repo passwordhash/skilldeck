@@ -181,6 +181,13 @@ func TestServerEndpoints(t *testing.T) {
 			wantSubstr: "console.log",
 		},
 		{
+			name:       "spa missing hashed asset returns 404 instead of index html",
+			method:     http.MethodGet,
+			target:     "/assets/DoctorScreen-stalehash.js",
+			wantStatus: http.StatusNotFound,
+			wantSubstr: "404 page not found",
+		},
+		{
 			name:       "spa fallback route",
 			method:     http.MethodGet,
 			target:     "/doctor/issues",

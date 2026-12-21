@@ -283,9 +283,13 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cleaned := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
-	if cleaned != "" {
+	if cleaned != "" && cleaned != "index.html" {
 		if info, err := fs.Stat(s.staticFS, cleaned); err == nil && !info.IsDir() {
 			http.FileServer(http.FS(s.staticFS)).ServeHTTP(w, r)
+			return
+		}
+		if cleaned == "assets" || strings.HasPrefix(cleaned, "assets/") || path.Ext(cleaned) != "" {
+			http.NotFound(w, r)
 			return
 		}
 	}
@@ -295,6 +299,7 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "index.html not found")
 		return
 	}
+	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(indexBytes)
