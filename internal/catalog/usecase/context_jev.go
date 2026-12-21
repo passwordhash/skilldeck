@@ -101,73 +101,98 @@ func (u *CatalogUseCase) AnalyzeJev(ctx context.Context) (models.JevAnalysisSumm
 	catalogHash := jev.ComputeCatalogHash(analyzable)
 
 	var summary models.JevAnalysisSummary
-	uncachedInputs := make([]jev.EntityAnalysisInput, 0, len(analyzable))
+	uncachedEntities := make([]models.Entity, 0, len(analyzable))
 	for _, entity := range analyzable {
-		cached, cacheErr := u.dependencies.Store.GetJevCache(ctx, entity.ContentSHA256, catalogHash)
+		applied, cacheErr := u.applyCachedJevEntity(ctx, entity, catalogHash)
 		if cacheErr != nil {
 			return models.JevAnalysisSummary{}, fmt.Errorf("AnalyzeJev: %w", cacheErr)
 		}
-		if cached != nil {
+		if applied {
 			summary.CachedEntities++
-			var payload cachedJevPayload
-			if unmarshalErr := json.Unmarshal([]byte(cached.ResponseJSON), &payload); unmarshalErr == nil {
+			continue
+		}
+		uncachedEntities = append(uncachedEntities, entity)
+	}
+
+	const jevPersistChunkSize = 6
+	for start := 0; start < len(uncachedEntities); start += jevPersistChunkSize {
+		end := min(start+jevPersistChunkSize, len(uncachedEntities))
+		chunkInputs := make([]jev.EntityAnalysisInput, 0, end-start)
+		seenChunkSHAs := make(map[string]struct{}, end-start)
+		deferredDuplicates := make([]models.Entity, 0)
+
+		for _, entity := range uncachedEntities[start:end] {
+			applied, cacheErr := u.applyCachedJevEntity(ctx, entity, catalogHash)
+			if cacheErr != nil {
+				return models.JevAnalysisSummary{}, fmt.Errorf("AnalyzeJev: %w", cacheErr)
+			}
+			if applied {
+				summary.CachedEntities++
+				continue
+			}
+			if entity.ContentSHA256 != "" {
+				if _, alreadyInChunk := seenChunkSHAs[entity.ContentSHA256]; alreadyInChunk {
+					deferredDuplicates = append(deferredDuplicates, entity)
+					continue
+				}
+				seenChunkSHAs[entity.ContentSHA256] = struct{}{}
+			}
+			chunkInputs = append(chunkInputs, jev.EntityAnalysisInput{
+				Entity:     entity,
+				Candidates: analyzable,
+			})
+		}
+
+		if len(chunkInputs) > 0 {
+			results, batchErr := u.dependencies.JevClient.AnalyzeEntitiesBatch(ctx, config, chunkInputs)
+			if batchErr != nil {
+				return models.JevAnalysisSummary{}, fmt.Errorf("AnalyzeJev: %w", batchErr)
+			}
+			for _, result := range results {
+				reboundEdges := jev.RebindEdgesForEntity(result.EntityID, result.ContentSHA256, result.Edges)
+				summary.AnalyzedEntities++
+				summary.DiscoveredEdges += len(reboundEdges)
+				summary.InputTokens += result.InputTokens
+				summary.EstimatedCostUSD += result.CostUSD
+
+				payloadBytes, marshalErr := json.Marshal(cachedJevPayload{
+					DomainTag:           result.DomainTag,
+					ManualRecommendProb: result.ManualRecommendProb,
+					Edges:               reboundEdges,
+				})
+				if marshalErr != nil {
+					return models.JevAnalysisSummary{}, fmt.Errorf("AnalyzeJev: %w", marshalErr)
+				}
+				saveCacheErr := u.dependencies.Store.SaveJevCache(ctx, models.JevCacheEntry{
+					ContentSHA256: result.ContentSHA256,
+					CatalogHash:   catalogHash,
+					Model:         config.Model,
+					ResponseJSON:  string(payloadBytes),
+					AnalyzedAt:    time.Now().UTC(),
+				})
+				if saveCacheErr != nil {
+					return models.JevAnalysisSummary{}, fmt.Errorf("AnalyzeJev: %w", saveCacheErr)
+				}
 				upsertErr := u.dependencies.Store.UpsertJevEntityResult(ctx, sqlite.UpsertJevEntityResultParams{
-					EntityID:     entity.ID,
-					SourceSHA256: entity.ContentSHA256,
-					DomainTag:    payload.DomainTag,
-					ManualProb:   payload.ManualRecommendProb,
-					JevEdges:     payload.Edges,
+					EntityID:     result.EntityID,
+					SourceSHA256: result.ContentSHA256,
+					DomainTag:    result.DomainTag,
+					ManualProb:   result.ManualRecommendProb,
+					JevEdges:     reboundEdges,
 				})
 				if upsertErr != nil {
 					return models.JevAnalysisSummary{}, fmt.Errorf("AnalyzeJev: %w", upsertErr)
 				}
 			}
-			continue
 		}
-		uncachedInputs = append(uncachedInputs, jev.EntityAnalysisInput{
-			Entity:     entity,
-			Candidates: analyzable,
-		})
-	}
 
-	if len(uncachedInputs) > 0 {
-		results, batchErr := u.dependencies.JevClient.AnalyzeEntitiesBatch(ctx, config, uncachedInputs)
-		if batchErr != nil {
-			return models.JevAnalysisSummary{}, fmt.Errorf("AnalyzeJev: %w", batchErr)
-		}
-		for _, result := range results {
-			summary.AnalyzedEntities++
-			summary.DiscoveredEdges += len(result.Edges)
-			summary.InputTokens += result.InputTokens
-			summary.EstimatedCostUSD += result.CostUSD
-
-			payloadBytes, marshalErr := json.Marshal(cachedJevPayload{
-				DomainTag:           result.DomainTag,
-				ManualRecommendProb: result.ManualRecommendProb,
-				Edges:               result.Edges,
-			})
-			if marshalErr != nil {
-				return models.JevAnalysisSummary{}, fmt.Errorf("AnalyzeJev: %w", marshalErr)
+		for _, duplicate := range deferredDuplicates {
+			applied, cacheErr := u.applyCachedJevEntity(ctx, duplicate, catalogHash)
+			if cacheErr != nil {
+				return models.JevAnalysisSummary{}, fmt.Errorf("AnalyzeJev: %w", cacheErr)
 			}
-			saveCacheErr := u.dependencies.Store.SaveJevCache(ctx, models.JevCacheEntry{
-				ContentSHA256: result.ContentSHA256,
-				CatalogHash:   catalogHash,
-				Model:         config.Model,
-				ResponseJSON:  string(payloadBytes),
-				AnalyzedAt:    time.Now().UTC(),
-			})
-			if saveCacheErr != nil {
-				return models.JevAnalysisSummary{}, fmt.Errorf("AnalyzeJev: %w", saveCacheErr)
-			}
-			upsertErr := u.dependencies.Store.UpsertJevEntityResult(ctx, sqlite.UpsertJevEntityResultParams{
-				EntityID:     result.EntityID,
-				SourceSHA256: result.ContentSHA256,
-				DomainTag:    result.DomainTag,
-				ManualProb:   result.ManualRecommendProb,
-				JevEdges:     result.Edges,
-			})
-			if upsertErr != nil {
-				return models.JevAnalysisSummary{}, fmt.Errorf("AnalyzeJev: %w", upsertErr)
+			if applied {
+				summary.CachedEntities++
 			}
 		}
 	}
@@ -250,6 +275,35 @@ func (u *CatalogUseCase) UpdateJevSettings(ctx context.Context, config models.Je
 	return u.GetJevSettings(ctx)
 }
 
+func (u *CatalogUseCase) applyCachedJevEntity(
+	ctx context.Context,
+	entity models.Entity,
+	catalogHash string,
+) (bool, error) {
+	cached, err := u.dependencies.Store.GetJevCache(ctx, entity.ContentSHA256, catalogHash)
+	if err != nil {
+		return false, err
+	}
+	if cached == nil {
+		return false, nil
+	}
+	var payload cachedJevPayload
+	if unmarshalErr := json.Unmarshal([]byte(cached.ResponseJSON), &payload); unmarshalErr == nil {
+		reboundEdges := jev.RebindEdgesForEntity(entity.ID, entity.ContentSHA256, payload.Edges)
+		upsertErr := u.dependencies.Store.UpsertJevEntityResult(ctx, sqlite.UpsertJevEntityResultParams{
+			EntityID:     entity.ID,
+			SourceSHA256: entity.ContentSHA256,
+			DomainTag:    payload.DomainTag,
+			ManualProb:   payload.ManualRecommendProb,
+			JevEdges:     reboundEdges,
+		})
+		if upsertErr != nil {
+			return false, upsertErr
+		}
+	}
+	return true, nil
+}
+
 func (u *CatalogUseCase) buildJevStatus(ctx context.Context, entities []models.Entity) (models.JevStatus, error) {
 	config, err := u.dependencies.ConfigStore.LoadConfig(ctx, u.dependencies.ConfigPath)
 	if err != nil {
@@ -264,8 +318,16 @@ func (u *CatalogUseCase) buildJevStatus(ctx context.Context, entities []models.E
 		return models.JevStatus{}, fmt.Errorf("buildJevStatus: %w", err)
 	}
 
-	analyzableCount := len(filterAnalyzableEntities(entities))
-	unindexed := max(analyzableCount-cacheStats.Count, 0)
+	analyzable := filterAnalyzableEntities(entities)
+	analyzableCount := len(analyzable)
+	indexedEntities := 0
+	for _, entity := range analyzable {
+		if entity.DomainTag != "" {
+			indexedEntities++
+		}
+	}
+	cachedCount := max(indexedEntities, min(cacheStats.Count, analyzableCount))
+	unindexed := max(analyzableCount-cachedCount, 0)
 
 	return models.JevStatus{
 		Configured:        strings.TrimSpace(config.APIKey) != "",
@@ -274,7 +336,7 @@ func (u *CatalogUseCase) buildJevStatus(ctx context.Context, entities []models.E
 		Model:             config.Model,
 		BaseURL:           config.BaseURL,
 		AutoAnalyzeOnScan: config.AutoAnalyzeOnScan,
-		CachedCount:       cacheStats.Count,
+		CachedCount:       cachedCount,
 		UnindexedCount:    unindexed,
 		CollisionCount:    len(collisions),
 		LastAnalyzedAt:    cacheStats.LastAnalyzedAt,

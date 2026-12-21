@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,10 +20,14 @@ import (
 )
 
 const (
-	defaultHTTPTimeoutSeconds = 45
+	defaultHTTPTimeoutSeconds = 90
 	maxCandidateTargets       = 35
 	maxCollisionPairs         = 80
-	defaultBatchConcurrency   = 6
+	defaultBatchConcurrency   = 3
+	maxDecisionAttempts       = 4
+	maxErrorBodyPreviewBytes  = 240
+	maxBlockTextRunes         = 900
+	maxTotalBlocksPayloadRune = 24000
 	edgeConfidenceThreshold   = 0.45
 	collisionThreshold        = 0.65
 )
@@ -175,8 +180,12 @@ func (c *Client) AnalyzeEntity(
 		if parseErr != nil {
 			continue
 		}
-		edgeID := buildEdgeID(input.Entity.ID, candidate.CanonicalName, edgeKind)
+		edgeID := buildEdgeID(input.Entity.ID, candidate.ID, candidate.CanonicalName, edgeKind)
+		if _, duplicate := edgeIndexByKey[edgeID]; duplicate {
+			continue
+		}
 		edgeIndexByKey[key] = len(edges)
+		edgeIndexByKey[edgeID] = len(edges)
 		edges = append(edges, models.GraphEdge{
 			ID:           edgeID,
 			FromEntityID: input.Entity.ID,
@@ -392,32 +401,71 @@ func (c *Client) postDecisions(
 		return decisionResponse{}, fmt.Errorf("postDecisions: %w", err)
 	}
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, config.BaseURL, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return decisionResponse{}, fmt.Errorf("postDecisions: %w", err)
-	}
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Authorization", "Bearer "+config.APIKey)
+	for attempt := 1; attempt <= maxDecisionAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return decisionResponse{}, fmt.Errorf("postDecisions: %w", err)
+		}
+		request, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, config.BaseURL, bytes.NewReader(bodyBytes))
+		if reqErr != nil {
+			return decisionResponse{}, fmt.Errorf("postDecisions: %w", reqErr)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+config.APIKey)
 
-	response, err := c.httpClient.Do(request)
-	if err != nil {
-		return decisionResponse{}, fmt.Errorf("postDecisions: %w", err)
-	}
-	defer func() { _ = response.Body.Close() }()
+		response, doErr := c.httpClient.Do(request)
+		if doErr != nil {
+			if ctx.Err() != nil {
+				return decisionResponse{}, fmt.Errorf("postDecisions: %w", ctx.Err())
+			}
+			if attempt < maxDecisionAttempts {
+				if sleepErr := sleepWithContext(ctx, backoffDelay(attempt, "")); sleepErr != nil {
+					return decisionResponse{}, fmt.Errorf("postDecisions: %w", sleepErr)
+				}
+				continue
+			}
+			return decisionResponse{}, fmt.Errorf("postDecisions: %w: %w", models.ErrJevUpstream, doErr)
+		}
 
-	rawBody, err := io.ReadAll(response.Body)
-	if err != nil {
-		return decisionResponse{}, fmt.Errorf("postDecisions: %w", err)
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return decisionResponse{}, fmt.Errorf("postDecisions: unexpected status %d: %s", response.StatusCode, strings.TrimSpace(string(rawBody)))
-	}
+		rawBody, readErr := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		if readErr != nil {
+			if attempt < maxDecisionAttempts && ctx.Err() == nil {
+				if sleepErr := sleepWithContext(ctx, backoffDelay(attempt, "")); sleepErr != nil {
+					return decisionResponse{}, fmt.Errorf("postDecisions: %w", sleepErr)
+				}
+				continue
+			}
+			return decisionResponse{}, fmt.Errorf("postDecisions: %w: %w", models.ErrJevUpstream, readErr)
+		}
 
-	parsed, err := parseDecisionResponseBody(rawBody)
-	if err != nil {
-		return decisionResponse{}, fmt.Errorf("postDecisions: %w", err)
+		if response.StatusCode >= 200 && response.StatusCode < 300 {
+			parsed, parseErr := parseDecisionResponseBody(rawBody)
+			if parseErr != nil {
+				return decisionResponse{}, fmt.Errorf("postDecisions: %w", parseErr)
+			}
+			return parsed, nil
+		}
+
+		if isRetryableStatusCode(response.StatusCode) && attempt < maxDecisionAttempts {
+			retryHeader := response.Header.Get("Retry-After")
+			if sleepErr := sleepWithContext(ctx, backoffDelay(attempt, retryHeader)); sleepErr != nil {
+				return decisionResponse{}, fmt.Errorf("postDecisions: %w", sleepErr)
+			}
+			continue
+		}
+
+		preview := strings.TrimSpace(string(rawBody))
+		if len(preview) > maxErrorBodyPreviewBytes {
+			preview = preview[:maxErrorBodyPreviewBytes] + "..."
+		}
+		return decisionResponse{}, fmt.Errorf(
+			"postDecisions: %w: status %d: %s",
+			models.ErrJevUpstream,
+			response.StatusCode,
+			preview,
+		)
 	}
-	return parsed, nil
+	return decisionResponse{}, fmt.Errorf("postDecisions: %w: exhausted retries", models.ErrJevUpstream)
 }
 
 func parseDecisionResponseBody(rawBody []byte) (decisionResponse, error) {
@@ -497,13 +545,27 @@ func summarizeBlockCriterion(block models.MarkdownBlock) string {
 
 func buildBlocksPayload(blocks []models.MarkdownBlock) []map[string]any {
 	result := make([]map[string]any, 0, len(blocks))
+	usedRunes := 0
 	for _, block := range blocks {
+		text := strings.TrimSpace(block.Text)
+		runes := []rune(text)
+		remaining := max(maxTotalBlocksPayloadRune-usedRunes, 0)
+		limit := min(maxBlockTextRunes, remaining)
+		switch {
+		case limit == 0:
+			text = ""
+		case len(runes) > limit:
+			text = string(runes[:limit]) + "..."
+			usedRunes += limit
+		default:
+			usedRunes += len(runes)
+		}
 		result = append(result, map[string]any{
 			"id":         block.ID,
 			"line_start": block.LineStart,
 			"line_end":   block.LineEnd,
 			"heading":    block.Heading,
-			"text":       block.Text,
+			"text":       text,
 		})
 	}
 	return result
@@ -520,6 +582,9 @@ func selectBestCandidates(source models.Entity, candidates []models.Entity, limi
 	scored := make([]scoredCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
 		if candidate.ID == source.ID || candidate.CanonicalName == source.CanonicalName {
+			continue
+		}
+		if candidate.ProjectRoot != "" && candidate.ProjectRoot != source.ProjectRoot {
 			continue
 		}
 		score := 0
@@ -636,7 +701,56 @@ func sanitizeQuestionKey(name string) string {
 	return builder.String()
 }
 
-func buildEdgeID(fromEntityID string, targetSlug string, edgeKind models.EdgeKind) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s", fromEntityID, targetSlug, edgeKind)))
+func buildEdgeID(fromEntityID, toEntityID, targetSlug string, edgeKind models.EdgeKind) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%s", fromEntityID, toEntityID, targetSlug, edgeKind)))
 	return "edge:jev:" + hex.EncodeToString(sum[:8])
+}
+
+func RebindEdgesForEntity(fromEntityID, sourceSHA256 string, edges []models.GraphEdge) []models.GraphEdge {
+	if len(edges) == 0 {
+		return nil
+	}
+	rebound := make([]models.GraphEdge, 0, len(edges))
+	seen := make(map[string]struct{}, len(edges))
+	for _, edge := range edges {
+		edge.FromEntityID = fromEntityID
+		edge.Origin = models.EdgeOriginJev
+		if sourceSHA256 != "" {
+			edge.SourceSHA256 = sourceSHA256
+		}
+		edge.ID = buildEdgeID(fromEntityID, edge.ToEntityID, edge.TargetSlug, edge.EdgeKind)
+		if _, exists := seen[edge.ID]; exists {
+			continue
+		}
+		seen[edge.ID] = struct{}{}
+		rebound = append(rebound, edge)
+	}
+	return rebound
+}
+
+func isRetryableStatusCode(statusCode int) bool {
+	return statusCode == http.StatusTooManyRequests ||
+		statusCode == http.StatusRequestTimeout ||
+		statusCode >= http.StatusInternalServerError
+}
+
+func backoffDelay(attempt int, retryAfterHeader string) time.Duration {
+	if trimmed := strings.TrimSpace(retryAfterHeader); trimmed != "" {
+		if seconds, err := strconv.Atoi(trimmed); err == nil && seconds > 0 && seconds <= 30 {
+			return time.Duration(seconds) * time.Second
+		}
+	}
+	shift := min(max(attempt-1, 0), 3)
+	return time.Duration(1<<shift) * time.Second
+}
+
+func sleepWithContext(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

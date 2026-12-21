@@ -343,6 +343,9 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "conflict", err.Error())
 	case errors.Is(err, models.ErrJevNotConfigured):
 		writeError(w, http.StatusUnprocessableEntity, "jev_not_configured", err.Error())
+	case errors.Is(err, models.ErrJevUpstream):
+		log.Printf("httpapi: %v", err)
+		writeError(w, http.StatusBadGateway, "jev_upstream", err.Error())
 	default:
 		log.Printf("httpapi: %v", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
