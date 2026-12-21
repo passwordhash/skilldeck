@@ -12,7 +12,7 @@ import { SegmentedControl } from "@/shared/components/SegmentedControl";
 import type { SegmentedOption } from "@/shared/components/SegmentedControl";
 import { StatusState } from "@/shared/components/StatusState";
 import { WorkbenchSkeleton } from "@/shared/components/WorkbenchSkeleton";
-import { resolvePolicyScope } from "@/shared/lib/entity.utils";
+import { resolvePolicyTarget } from "@/shared/lib/entity.utils";
 
 interface ContextScreenProps {
   snapshot: CatalogSnapshot;
@@ -58,8 +58,7 @@ export function ContextScreen({
         {
           entityId,
           harnessId: activeHarness.id,
-          scope: resolvePolicyScope(activeHarness, projectRoot),
-          projectRoot,
+          ...resolvePolicyTarget(activeHarness, projectRoot),
           mode,
         },
         { onError: (error) => onError(error.message) },
@@ -83,8 +82,17 @@ export function ContextScreen({
       </div>
 
       <div className="flex-1 overflow-auto p-3">
-        {previewQuery.isLoading && <WorkbenchSkeleton rows={5} />}
-        {previewQuery.isError && (
+        {snapshot.harnesses.length === 0 && (
+          <StatusState
+            variant="empty"
+            title="No harnesses detected"
+            description="Run Rescan to detect installed harnesses and preview their context."
+          />
+        )}
+        {snapshot.harnesses.length > 0 && previewQuery.isLoading && (
+          <WorkbenchSkeleton rows={5} />
+        )}
+        {snapshot.harnesses.length > 0 && previewQuery.isError && (
           <StatusState
             variant="error"
             title="Failed to load context preview"
@@ -93,7 +101,7 @@ export function ContextScreen({
             onAction={() => void previewQuery.refetch()}
           />
         )}
-        {previewQuery.data && (
+        {snapshot.harnesses.length > 0 && previewQuery.data && (
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
             <InstructionCascade
               layers={previewQuery.data.layers}

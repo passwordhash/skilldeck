@@ -9,7 +9,7 @@ interface JevSettingsFieldsProps {
   onProviderChange: (provider: JevProvider) => void;
   apiKey: string;
   onApiKeyChange: (value: string) => void;
-  maskedKey: string | undefined;
+  maskedKey: string;
   model: string;
   onModelChange: (value: string) => void;
   baseUrl: string;
@@ -71,7 +71,6 @@ export function JevSettingsFields({
           type="text"
           value={model}
           onChange={(event) => onModelChange(event.target.value)}
-          placeholder="google/gemini-2.5-flash"
           className="mt-1 min-h-9 w-full rounded-md border border-border bg-surface px-2.5 text-xs text-foreground"
         />
       </div>
@@ -85,9 +84,12 @@ export function JevSettingsFields({
           type="url"
           value={baseUrl}
           onChange={(event) => onBaseUrlChange(event.target.value)}
-          placeholder="https://openrouter.ai/api/v1"
+          aria-describedby="jev-base-url-hint"
           className="mt-1 min-h-9 w-full rounded-md border border-border bg-surface px-2.5 text-xs text-foreground"
         />
+        <p id="jev-base-url-hint" className="mt-1 text-[11px] text-foreground-muted">
+          Leave empty for default
+        </p>
       </div>
 
       <label className="flex min-h-9 items-center gap-2 text-xs text-foreground">

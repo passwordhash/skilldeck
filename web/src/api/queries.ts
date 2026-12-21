@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import type { UseQueryResult } from "@tanstack/react-query";
+import { LIVE_POLL_MS } from "@/config/workbench.config";
 import {
   fetchBackups,
   fetchContextPreview,
@@ -44,6 +45,8 @@ export function useSnapshotQuery(
   return useQuery({
     queryKey: QUERY_KEYS.snapshot(projectRoot),
     queryFn: () => fetchSnapshot(projectRoot),
+    refetchInterval: LIVE_POLL_MS,
+    refetchIntervalInBackground: false,
   });
 }
 
@@ -65,6 +68,8 @@ export function useContextPreviewQuery(
     queryKey: QUERY_KEYS.contextPreview(harnessId, projectRoot),
     queryFn: () => fetchContextPreview(harnessId, projectRoot),
     enabled: Boolean(harnessId),
+    refetchInterval: LIVE_POLL_MS,
+    refetchIntervalInBackground: false,
   });
 }
 

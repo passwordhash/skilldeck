@@ -1,11 +1,11 @@
 import type { JSX } from "react";
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
   useBackupsQuery,
   useDoctorFixMutation,
   useRestoreBackupMutation,
 } from "@/api/queries";
-import type { CatalogSnapshot, DoctorIssue, FixAction } from "@/api/types";
+import type { BackupRecord, CatalogSnapshot, DoctorIssue, FixAction } from "@/api/types";
 import {
   DOCTOR_GROUPS,
   DOCTOR_GROUP_LABELS,
@@ -32,6 +32,7 @@ export function DoctorScreen({ snapshot, onError }: DoctorScreenProps): JSX.Elem
   const backupsQuery = useBackupsQuery();
   const fixMutation = useDoctorFixMutation();
   const restoreMutation = useRestoreBackupMutation();
+  const [lastPreRestoreBackup, setLastPreRestoreBackup] = useState<BackupRecord | null>(null);
 
   const grouped = useMemo(() => {
     const map: Record<DoctorGroupKey, DoctorIssue[]> = {
@@ -60,6 +61,7 @@ export function DoctorScreen({ snapshot, onError }: DoctorScreenProps): JSX.Elem
   const handleRestore = useCallback(
     (backupId: string): void => {
       restoreMutation.mutate(backupId, {
+        onSuccess: (result) => setLastPreRestoreBackup(result.preRestoreBackup),
         onError: (error) => onError(error.message),
       });
     },
@@ -111,6 +113,7 @@ export function DoctorScreen({ snapshot, onError }: DoctorScreenProps): JSX.Elem
           onRetry={() => void backupsQuery.refetch()}
           onRestore={handleRestore}
           isRestoring={restoreMutation.isPending}
+          lastPreRestoreBackup={lastPreRestoreBackup}
         />
       </div>
     </div>

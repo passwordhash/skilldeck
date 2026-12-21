@@ -11,14 +11,16 @@ import {
   useUpdateJevSettingsMutation,
 } from "@/api/queries";
 import type { JevSettingsIn } from "@/api/types";
-import { GLOBAL_PROJECT_VALUE, WORKBENCH_TABS } from "@/config/workbench.config";
+import { API_ERROR_CODES, GLOBAL_PROJECT_VALUE, WORKBENCH_TABS } from "@/config/workbench.config";
 import type { WorkbenchTab } from "@/config/workbench.config";
 import { InspectorDrawer } from "@/features/inspector/InspectorDrawer";
 import { JevSettingsModal } from "@/features/topbar/JevSettingsModal";
 import { SaveProfileModal } from "@/features/topbar/SaveProfileModal";
 import { TopBar } from "@/features/topbar/TopBar";
+import { getApiErrorCode } from "@/api/client";
 import { ErrorBanner } from "@/shared/components/ErrorBanner";
 import { StatusState } from "@/shared/components/StatusState";
+import { WorkbenchErrorBoundary } from "@/shared/components/WorkbenchErrorBoundary";
 import { WorkbenchSkeleton } from "@/shared/components/WorkbenchSkeleton";
 import { useTheme } from "@/shared/hooks/useTheme";
 import { WorkbenchViewport } from "@/WorkbenchViewport";
@@ -41,6 +43,7 @@ export function App(): JSX.Element {
   const createProfileMutation = useCreateProfileMutation();
   const updateJevSettingsMutation = useUpdateJevSettingsMutation();
   const snapshot = snapshotQuery.data;
+  const jevStatus = jevSettingsQuery.data;
 
   const handleSelectEntity = useCallback((entityId: string, blockId?: string): void => {
     setInspected({ entityId, blockId: blockId ?? null });
@@ -52,14 +55,6 @@ export function App(): JSX.Element {
   const handleRescan = useCallback((): void => {
     scanMutation.mutate(undefined, { onError: (error) => setErrorBanner(error.message) });
   }, [scanMutation]);
-
-  const handleJevAnalyze = useCallback((): void => {
-    if (!snapshot?.jevStatus.configured) {
-      setJevSettingsOpen(true);
-      return;
-    }
-    jevAnalyzeMutation.mutate(undefined, { onError: (error) => setErrorBanner(error.message) });
-  }, [jevAnalyzeMutation, snapshot]);
 
   const handleApplyProfile = useCallback(
     (profileId: string): void => {
@@ -104,11 +99,33 @@ export function App(): JSX.Element {
   }, [createProfileMutation]);
 
   const handleOpenJevSettings = useCallback((): void => {
+    if (!jevSettingsQuery.data) {
+      setErrorBanner("Jev settings are not loaded yet. Try again in a moment.");
+      void jevSettingsQuery.refetch();
+      return;
+    }
     updateJevSettingsMutation.reset();
     setJevSettingsOpen(true);
-  }, [updateJevSettingsMutation]);
+  }, [jevSettingsQuery, updateJevSettingsMutation]);
+
+  const handleJevAnalyze = useCallback((): void => {
+    if (!jevStatus?.configured) {
+      handleOpenJevSettings();
+      return;
+    }
+    jevAnalyzeMutation.mutate(undefined, {
+      onError: (error) => {
+        if (getApiErrorCode(error) === API_ERROR_CODES.JEV_NOT_CONFIGURED) {
+          handleOpenJevSettings();
+          return;
+        }
+        setErrorBanner(error.message);
+      },
+    });
+  }, [jevAnalyzeMutation, jevStatus, handleOpenJevSettings]);
 
   return (
+    <WorkbenchErrorBoundary resetKey="app">
     <div className="flex h-full flex-col bg-surface text-foreground">
       <TopBar
         activeTab={activeTab}
@@ -177,16 +194,17 @@ export function App(): JSX.Element {
         />
       )}
 
-      {jevSettingsOpen && (
+      {jevSettingsOpen && jevStatus && (
         <JevSettingsModal
           open={jevSettingsOpen}
           onClose={() => setJevSettingsOpen(false)}
-          status={jevSettingsQuery.data ?? snapshot?.jevStatus}
+          status={jevStatus}
           onSave={handleSaveJevSettings}
           isSaving={updateJevSettingsMutation.isPending}
           errorMessage={updateJevSettingsMutation.error?.message ?? null}
         />
       )}
     </div>
+    </WorkbenchErrorBoundary>
   );
 }

@@ -21,7 +21,6 @@ export function useTheme(): { theme: ThemeMode; toggleTheme: () => void } {
     } else {
       root.classList.remove("dark");
     }
-    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
   }, [theme]);
 
   useEffect(() => {
@@ -39,9 +38,12 @@ export function useTheme(): { theme: ThemeMode; toggleTheme: () => void } {
   }, []);
 
   const toggleTheme = useCallback((): void => {
-    setTheme((prev) =>
-      prev === THEME_MODES.DARK ? THEME_MODES.LIGHT : THEME_MODES.DARK,
-    );
+    setTheme((prev) => {
+      const next =
+        prev === THEME_MODES.DARK ? THEME_MODES.LIGHT : THEME_MODES.DARK;
+      window.localStorage.setItem(THEME_STORAGE_KEY, next);
+      return next;
+    });
   }, []);
 
   return { theme, toggleTheme };

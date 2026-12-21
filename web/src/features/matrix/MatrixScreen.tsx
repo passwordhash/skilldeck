@@ -1,5 +1,5 @@
 import type { JSX } from "react";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useBulkPolicyMutation, useSetPolicyMutation } from "@/api/queries";
 import type {
   CatalogSnapshot,
@@ -17,7 +17,7 @@ import { MatrixTable } from "@/features/matrix/MatrixTable";
 import { MatrixToolbar } from "@/features/matrix/MatrixToolbar";
 import { StatusState } from "@/shared/components/StatusState";
 import { useDebouncedValue } from "@/shared/hooks/useDebouncedValue";
-import { collectDomainTags, resolvePolicyScope } from "@/shared/lib/entity.utils";
+import { collectDomainTags, resolvePolicyTarget } from "@/shared/lib/entity.utils";
 
 interface MatrixScreenProps {
   snapshot: CatalogSnapshot;
@@ -39,6 +39,9 @@ export function MatrixScreen({
   const [onlyUnusedAuto, setOnlyUnusedAuto] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [bulkHarnessId, setBulkHarnessId] = useState(snapshot.harnesses[0]?.id ?? "");
+  const [bulkSummary, setBulkSummary] = useState<{ applied: number; skipped: number } | null>(
+    null,
+);
 
   const debouncedSearch = useDebouncedValue(search);
   const setPolicyMutation = useSetPolicyMutation();
@@ -75,7 +78,14 @@ export function MatrixScreen({
 
   const activeBulkHarnessId = bulkHarnessId || (snapshot.harnesses[0]?.id ?? "");
 
+  // The summary describes one bulk run against one target; a different project or harness
+  // makes it stale.
+  useEffect(() => {
+    setBulkSummary(null);
+  }, [projectRoot, activeBulkHarnessId]);
+
   const handleToggleSelect = useCallback((entityId: string): void => {
+    setBulkSummary(null);
     setSelectedIds((previous) => {
       const next = new Set(previous);
       if (next.has(entityId)) {
@@ -97,8 +107,7 @@ export function MatrixScreen({
         {
           entityId: entity.id,
           harnessId: harness.id,
-          scope: resolvePolicyScope(harness, projectRoot),
-          projectRoot,
+          ...resolvePolicyTarget(harness, projectRoot),
           mode,
         },
         { onError: (error) => onError(error.message) },
@@ -113,11 +122,20 @@ export function MatrixScreen({
         (harness) => harness.id === activeBulkHarnessId,
       );
       const items = buildBulkPolicyItems(selectedEntities, targetHarness, projectRoot, mode);
+      const skipped = selectedEntities.length - items.length;
       if (items.length === 0) {
+        setBulkSummary({ applied: 0, skipped });
+        setSelectedIds(new Set());
         return;
       }
       bulkMutation.mutate(items, {
-        onSuccess: () => setSelectedIds(new Set()),
+        onSuccess: (result) => {
+          setBulkSummary({
+            applied: result.updatedCount,
+            skipped: selectedEntities.length - result.updatedCount,
+          });
+          setSelectedIds(new Set());
+        },
         onError: (error) => onError(error.message),
       });
     },
@@ -156,6 +174,7 @@ export function MatrixScreen({
         harnesses={snapshot.harnesses}
         onBulkApply={handleBulkApply}
         isBulkUpdating={bulkMutation.isPending}
+        bulkSummary={bulkSummary}
       />
 
       <div className="flex-1 overflow-auto p-3">

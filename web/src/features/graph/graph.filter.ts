@@ -19,7 +19,6 @@ export interface GraphFilters {
   domainTag: string;
   onlyBrokenOrConflicts: boolean;
   hideBuiltin: boolean;
-  search: string;
 }
 
 function mergeCollisionEdges(
@@ -130,4 +129,21 @@ export function filterGraphData(
     (edge) => entityIdSet.has(edge.fromEntityId) && entityIdSet.has(edge.toEntityId),
   );
   return { entities: visibleEntities, edges: finalEdges };
+}
+
+export function collectHighlightedEntityIds(entities: Entity[], searchTerm: string): Set<string> {
+  const normalized = searchTerm.trim().toLowerCase();
+  const ids = new Set<string>();
+  if (!normalized) {
+    return ids;
+  }
+  for (const entity of entities) {
+    if (
+      entity.canonicalName.toLowerCase().includes(normalized) ||
+      entity.sourceLabel.toLowerCase().includes(normalized)
+    ) {
+      ids.add(entity.id);
+    }
+  }
+  return ids;
 }

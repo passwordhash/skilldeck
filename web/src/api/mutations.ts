@@ -14,7 +14,6 @@ import {
   updateJevSettings,
 } from "@/api/client";
 import type {
-  BackupRecord,
   BulkPolicyOut,
   CatalogSnapshot,
   CreateProfileIn,
@@ -26,6 +25,7 @@ import type {
   JevSettingsIn,
   JevStatus,
   Profile,
+  RestoreBackupOut,
   SetPolicyIn,
   SetPolicyOut,
 } from "@/api/types";
@@ -177,7 +177,7 @@ export function useDoctorFixMutation(): UseMutationResult<
 }
 
 export function useRestoreBackupMutation(): UseMutationResult<
-  BackupRecord,
+  RestoreBackupOut,
   Error,
   string
 > {
@@ -186,6 +186,7 @@ export function useRestoreBackupMutation(): UseMutationResult<
     mutationFn: restoreBackup,
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["snapshot"] });
+      void queryClient.invalidateQueries({ queryKey: ["contextPreview"] });
       void queryClient.invalidateQueries({ queryKey: ["backups"] });
       void queryClient.invalidateQueries({ queryKey: ["entityContent"] });
     },

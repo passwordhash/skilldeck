@@ -1,5 +1,5 @@
 import type { JSX } from "react";
-import { Search } from "lucide-react";
+import { RotateCcw, Search } from "lucide-react";
 import type { HarnessDescriptor } from "@/api/types";
 import {
   ALL_FILTER_VALUE,
@@ -24,6 +24,7 @@ interface GraphToolbarProps {
   onToggleBrokenOrConflicts: () => void;
   hideBuiltin: boolean;
   onToggleHideBuiltin: () => void;
+  onResetLayout: () => void;
 }
 
 export function GraphToolbar({
@@ -41,6 +42,7 @@ export function GraphToolbar({
   onToggleBrokenOrConflicts,
   hideBuiltin,
   onToggleHideBuiltin,
+  onResetLayout,
 }: GraphToolbarProps): JSX.Element {
   return (
     <div className="flex flex-wrap items-center gap-2 border-b border-border bg-surface-elevated px-3 py-2">
@@ -106,6 +108,17 @@ export function GraphToolbar({
         hideBuiltin={hideBuiltin}
         onToggleHideBuiltin={onToggleHideBuiltin}
       />
+
+      <button
+        type="button"
+        onClick={onResetLayout}
+        title="Reset node positions to automatic layout"
+        aria-label="Reset layout"
+        className="inline-flex min-h-9 items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 text-xs text-foreground"
+      >
+        <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+        Reset Layout
+      </button>
     </div>
   );
 }

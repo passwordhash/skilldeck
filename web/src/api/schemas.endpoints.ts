@@ -111,3 +111,8 @@ export const backupRecordSchema = z.object({
 export const backupsListSchema = z.object({
   items: zArray(backupRecordSchema),
 });
+
+export const restoreBackupOutSchema = z.object({
+  record: backupRecordSchema,
+  preRestoreBackup: backupRecordSchema.nullable(),
+});

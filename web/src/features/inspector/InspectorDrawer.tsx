@@ -7,7 +7,7 @@ import {
 } from "@/api/queries";
 import type {
   CatalogSnapshot,
-  EdgeVerdict,
+  EdgeOverrideVerdict,
   GraphEdge,
   HarnessDescriptor,
   VisibilityMode,
@@ -16,7 +16,7 @@ import { InspectorEdges } from "@/features/inspector/InspectorEdges";
 import { InspectorHeader } from "@/features/inspector/InspectorHeader";
 import { InspectorPolicies } from "@/features/inspector/InspectorPolicies";
 import { InspectorSource } from "@/features/inspector/InspectorSource";
-import { resolvePolicyScope } from "@/shared/lib/entity.utils";
+import { resolvePolicyTarget } from "@/shared/lib/entity.utils";
 
 interface InspectorDrawerProps {
   snapshot: CatalogSnapshot;
@@ -77,8 +77,7 @@ export function InspectorDrawer({
         {
           entityId: entity.id,
           harnessId: harness.id,
-          scope: resolvePolicyScope(harness, projectRoot),
-          projectRoot,
+          ...resolvePolicyTarget(harness, projectRoot),
           mode,
         },
         { onError: (error) => onError(error.message) },
@@ -88,7 +87,7 @@ export function InspectorDrawer({
   );
 
   const handleOverrideEdge = useCallback(
-    (edge: GraphEdge, verdict: EdgeVerdict): void => {
+    (edge: GraphEdge, verdict: EdgeOverrideVerdict): void => {
       overrideEdgeMutation.mutate(
         {
           fromEntityId: edge.fromEntityId,

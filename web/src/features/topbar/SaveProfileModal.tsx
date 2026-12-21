@@ -30,7 +30,7 @@ export function SaveProfileModal({
   };
 
   return (
-    <ModalDialog open={open} title="Save Profile Preset" onClose={onClose}>
+    <ModalDialog open={open} title="Save Profile Preset" onClose={onClose} isBusy={isSaving}>
       <form onSubmit={handleSubmit} className="space-y-3">
         {errorMessage && (
           <p
@@ -76,6 +76,7 @@ export function SaveProfileModal({
         <div className="flex justify-end gap-2 pt-2">
           <button
             type="button"
+            disabled={isSaving}
             onClick={onClose}
             className="min-h-9 rounded-md border border-border bg-surface px-3 text-xs font-medium text-foreground hover:bg-surface-hover"
           >

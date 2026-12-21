@@ -9,6 +9,7 @@ import {
 } from "@/config/workbench.config";
 import { formatProbability } from "@/shared/lib/formatters";
 
+export { collectHighlightedEntityIds } from "@/features/graph/graph.filter";
 export { filterGraphData } from "@/features/graph/graph.filter";
 export type { GraphFilters } from "@/features/graph/graph.filter";
 
@@ -51,9 +52,7 @@ export async function layoutGraph(
   edges: GraphEdge[],
   harnesses: HarnessDescriptor[],
   projectRoot: string,
-  searchTerm: string,
 ): Promise<{ nodes: Node<EntityNodeData>[]; edges: Edge[] }> {
-  const normalizedSearch = searchTerm.trim().toLowerCase();
   const orchestratorIds = new Set<string>();
   for (const edge of edges) {
     if (
@@ -94,19 +93,12 @@ export async function layoutGraph(
     positionMap.set(child.id, { x: child.x ?? 0, y: child.y ?? 0 });
   }
 
-  const nodes: Node<EntityNodeData>[] = entities.map((entity) => {
-    const position = positionMap.get(entity.id) ?? { x: 0, y: 0 };
-    const highlighted =
-      normalizedSearch.length > 0 &&
-      (entity.canonicalName.toLowerCase().includes(normalizedSearch) ||
-        entity.sourceLabel.toLowerCase().includes(normalizedSearch));
-    return {
-      id: entity.id,
-      type: "entityNode",
-      position,
-      data: { entity, harnesses, projectRoot, highlighted },
-    };
-  });
+  const nodes: Node<EntityNodeData>[] = entities.map((entity) => ({
+    id: entity.id,
+    type: "entityNode",
+    position: positionMap.get(entity.id) ?? { x: 0, y: 0 },
+    data: { entity, harnesses, projectRoot, highlighted: false },
+  }));
 
   const flowEdges: Edge[] = edges.map((edge) => {
     const isJev = edge.origin === EDGE_ORIGINS.JEV;
@@ -135,4 +127,17 @@ export async function layoutGraph(
   });
 
   return { nodes, edges: flowEdges };
+}
+
+export function mergeNodePositions(
+  nodes: Node<EntityNodeData>[],
+  positions: Map<string, { x: number; y: number }>,
+): Node<EntityNodeData>[] {
+  if (positions.size === 0) {
+    return nodes;
+  }
+  return nodes.map((node) => {
+    const moved = positions.get(node.id);
+    return moved ? { ...node, position: moved } : node;
+  });
 }

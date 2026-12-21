@@ -1,7 +1,7 @@
+import { z } from "zod";
 import type { ZodType, ZodTypeDef } from "zod";
 import { catalogSnapshotSchema, jevStatusSchema, profileSchema } from "@/api/schemas";
 import {
-  backupRecordSchema,
   backupsListSchema,
   bulkPolicyOutSchema,
   contextPreviewSchema,
@@ -10,6 +10,7 @@ import {
   edgeOverrideSchema,
   entityContentDetailSchema,
   jevAnalysisSummarySchema,
+  restoreBackupOutSchema,
   setPolicyOutSchema,
 } from "@/api/schemas.endpoints";
 import type {
@@ -27,9 +28,51 @@ import type {
   JevSettingsIn,
   JevStatus,
   Profile,
+  RestoreBackupOut,
   SetPolicyIn,
   SetPolicyOut,
 } from "@/api/types";
+
+const apiErrorEnvelopeSchema = z.object({
+  error: z.object({
+    code: z.string(),
+    message: z.string(),
+  }),
+});
+
+export class ApiError extends Error {
+  public readonly code: string;
+  public readonly status: number;
+
+  public constructor(code: string, message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export function getApiErrorCode(error: unknown): string | null {
+  return error instanceof ApiError ? error.code : null;
+}
+
+async function readErrorMessage(response: Response): Promise<ApiError> {
+  const fallback = `Request failed with status ${String(response.status)}`;
+  const text = await response.text();
+  if (!text) {
+    return new ApiError("request_failed", fallback, response.status);
+  }
+  try {
+    const parsed: unknown = JSON.parse(text);
+    const envelope = apiErrorEnvelopeSchema.safeParse(parsed);
+    if (envelope.success) {
+      return new ApiError(envelope.data.error.code, envelope.data.error.message, response.status);
+    }
+  } catch {
+    // Not JSON: fall through to raw text.
+  }
+  return new ApiError("request_failed", text, response.status);
+}
 
 async function requestJson<T>(
   url: string,
@@ -45,8 +88,7 @@ async function requestJson<T>(
   });
 
   if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `Request failed with status ${String(response.status)}`);
+    throw await readErrorMessage(response);
   }
 
   const data: unknown = await response.json();
@@ -157,10 +199,10 @@ export async function fetchBackups(): Promise<BackupRecord[]> {
   return response.items;
 }
 
-export function restoreBackup(backupId: string): Promise<BackupRecord> {
+export function restoreBackup(backupId: string): Promise<RestoreBackupOut> {
   return requestJson(
     `/api/v1/backups/${encodeURIComponent(backupId)}/restore`,
-    backupRecordSchema,
+    restoreBackupOutSchema,
     { method: "POST" },
   );
 }

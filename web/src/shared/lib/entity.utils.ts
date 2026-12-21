@@ -70,14 +70,19 @@ export function resolveEffectiveMode(
   return VISIBILITY_MODES.OFF;
 }
 
-export function resolvePolicyScope(
+export interface PolicyTarget {
+  scope: PolicyScope;
+  projectRoot: string;
+}
+
+export function resolvePolicyTarget(
   harness: HarnessDescriptor,
   projectRoot: string,
-): PolicyScope {
+): PolicyTarget {
   if (projectRoot && harness.supportsProjectScope) {
-    return POLICY_SCOPES.PROJECT;
+    return { scope: POLICY_SCOPES.PROJECT, projectRoot };
   }
-  return POLICY_SCOPES.GLOBAL;
+  return { scope: POLICY_SCOPES.GLOBAL, projectRoot: "" };
 }
 
 export function collectDomainTags(entities: Entity[]): string[] {

@@ -1,6 +1,6 @@
 import type { JSX } from "react";
 import { useMemo } from "react";
-import type { EdgeVerdict, GraphEdge } from "@/api/types";
+import type { EdgeOverrideVerdict, GraphEdge } from "@/api/types";
 import { InspectorEdgeCard } from "@/features/inspector/InspectorEdgeCard";
 
 interface InspectorEdgesProps {
@@ -8,7 +8,7 @@ interface InspectorEdgesProps {
   edges: GraphEdge[];
   entityNameById: Map<string, string>;
   onSelectBlock: (blockId: string) => void;
-  onOverrideEdge: (edge: GraphEdge, verdict: EdgeVerdict) => void;
+  onOverrideEdge: (edge: GraphEdge, verdict: EdgeOverrideVerdict) => void;
   isUpdating: boolean;
 }
 
