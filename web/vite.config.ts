@@ -17,7 +17,7 @@ export default defineConfig({
         manualChunks: {
           "vendor-react": ["react", "react-dom", "@tanstack/react-query"],
           "vendor-flow": ["@xyflow/react"],
-          "vendor-elk": ["elkjs"],
+          "vendor-elk": ["elkjs/lib/elk.bundled.js"],
         },
       },
     },
