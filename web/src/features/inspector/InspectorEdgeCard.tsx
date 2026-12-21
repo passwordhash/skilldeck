@@ -1,6 +1,6 @@
 import type { JSX } from "react";
 import { Check, RotateCcw, X } from "lucide-react";
-import type { EdgeVerdict, GraphEdge } from "@/api/types";
+import type { EdgeOverrideVerdict, EdgeVerdict, GraphEdge } from "@/api/types";
 import { EDGE_KIND_LABELS } from "@/config/labels.config";
 import { EDGE_ORIGINS, EDGE_VERDICTS } from "@/config/workbench.config";
 import { formatLineRange, formatProbability } from "@/shared/lib/formatters";
@@ -10,7 +10,7 @@ interface InspectorEdgeCardProps {
   isOutgoing: boolean;
   peerName: string;
   onSelectBlock: (blockId: string) => void;
-  onOverrideEdge: (edge: GraphEdge, verdict: EdgeVerdict) => void;
+  onOverrideEdge: (edge: GraphEdge, verdict: EdgeOverrideVerdict) => void;
   isUpdating: boolean;
 }
 

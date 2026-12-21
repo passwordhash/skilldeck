@@ -1,14 +1,25 @@
 import type { JSX, MouseEvent } from "react";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Background, Controls, MiniMap, ReactFlow } from "@xyflow/react";
-import type { Edge, Node } from "@xyflow/react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Background,
+  Controls,
+  MiniMap,
+  ReactFlow,
+  useNodesState,
+} from "@xyflow/react";
+import type { Edge, Node, NodeChange } from "@xyflow/react";
 import type { CatalogSnapshot, GraphEdge } from "@/api/types";
 import {
   ALL_FILTER_VALUE,
   DEFAULT_JEV_THRESHOLD,
 } from "@/config/workbench.config";
 import { EntityNode } from "@/features/graph/EntityNode";
-import { filterGraphData, layoutGraph } from "@/features/graph/graph.utils";
+import {
+  collectHighlightedEntityIds,
+  filterGraphData,
+  layoutGraph,
+  mergeNodePositions,
+} from "@/features/graph/graph.utils";
 import type { EntityNodeData } from "@/features/graph/graph.utils";
 import { GraphToolbar } from "@/features/graph/GraphToolbar";
 import { StatusState } from "@/shared/components/StatusState";
@@ -34,12 +45,14 @@ export function GraphScreen({
   const [domainTag, setDomainTag] = useState(ALL_FILTER_VALUE);
   const [onlyBrokenOrConflicts, setOnlyBrokenOrConflicts] = useState(false);
   const [hideBuiltin, setHideBuiltin] = useState(false);
-  const [layout, setLayout] = useState<{
-    nodes: Node<EntityNodeData>[];
-    edges: Edge[];
-  }>({ nodes: [], edges: [] });
+  const [nodes, setNodes, onNodesChange] = useNodesState<Node<EntityNodeData>>([]);
+  const [edges, setEdges] = useState<Edge[]>([]);
+  const movedPositions = useRef(new Map<string, { x: number; y: number }>());
+  const [layoutError, setLayoutError] = useState<string | null>(null);
+  const [layoutNonce, setLayoutNonce] = useState(0);
 
   const debouncedSearch = useDebouncedValue(search);
+  const debouncedThreshold = useDebouncedValue(jevThreshold);
   const domainTags = useMemo(
     () => collectDomainTags(snapshot.entities),
     [snapshot.entities],
@@ -52,12 +65,11 @@ export function GraphScreen({
         snapshot.edges,
         snapshot.doctorSummary.issues,
         {
-          jevThreshold,
+          jevThreshold: debouncedThreshold,
           harnessId,
           domainTag,
           onlyBrokenOrConflicts,
           hideBuiltin,
-          search: debouncedSearch,
         },
         projectRoot,
       ),
@@ -65,33 +77,71 @@ export function GraphScreen({
       snapshot.entities,
       snapshot.edges,
       snapshot.doctorSummary.issues,
-      jevThreshold,
+      debouncedThreshold,
       harnessId,
       domainTag,
       onlyBrokenOrConflicts,
       hideBuiltin,
-      debouncedSearch,
       projectRoot,
     ],
   );
 
+  const highlightedIds = useMemo(
+    () => collectHighlightedEntityIds(snapshot.entities, debouncedSearch),
+    [snapshot.entities, debouncedSearch],
+  );
+
+  const highlightedNodes = useMemo(
+    () =>
+      nodes.map((node) => ({
+        ...node,
+        data: { ...node.data, highlighted: highlightedIds.has(node.id) },
+      })),
+    [nodes, highlightedIds],
+  );
+
   useEffect(() => {
     let cancelled = false;
-    void layoutGraph(
-      filtered.entities,
-      filtered.edges,
-      snapshot.harnesses,
-      projectRoot,
-      debouncedSearch,
-    ).then((result) => {
-      if (!cancelled) {
-        setLayout(result);
-      }
-    });
+    setLayoutError(null);
+    layoutGraph(filtered.entities, filtered.edges, snapshot.harnesses, projectRoot)
+      .then((result) => {
+        if (cancelled) {
+          return;
+        }
+        setNodes(mergeNodePositions(result.nodes, movedPositions.current));
+        setEdges(result.edges);
+      })
+      .catch((error: unknown) => {
+        if (cancelled) {
+          return;
+        }
+        setLayoutError(error instanceof Error ? error.message : "Unexpected layout failure");
+      });
     return () => {
       cancelled = true;
     };
-  }, [filtered, snapshot.harnesses, projectRoot, debouncedSearch]);
+  }, [filtered, snapshot.harnesses, projectRoot, setNodes, layoutNonce]);
+
+  const handleNodesChange = useCallback(
+    (changes: NodeChange<Node<EntityNodeData>>[]): void => {
+      for (const change of changes) {
+        if (change.type === "position" && change.position) {
+          movedPositions.current.set(change.id, change.position);
+        }
+      }
+      onNodesChange(changes);
+    },
+    [onNodesChange],
+  );
+
+  const handleRetryLayout = useCallback((): void => {
+    setLayoutNonce((nonce) => nonce + 1);
+  }, []);
+
+  const handleResetLayout = useCallback((): void => {
+    movedPositions.current.clear();
+    setLayoutNonce((nonce) => nonce + 1);
+  }, []);
 
   const handleResetFilters = useCallback((): void => {
     setSearch("");
@@ -147,6 +197,7 @@ export function GraphScreen({
         onToggleBrokenOrConflicts={handleToggleBroken}
         hideBuiltin={hideBuiltin}
         onToggleHideBuiltin={handleToggleHideBuiltin}
+        onResetLayout={handleResetLayout}
       />
 
       <div className="relative flex-1">
@@ -170,11 +221,23 @@ export function GraphScreen({
             />
           </div>
         )}
-        {!isEmpty && !isFilteredEmpty && (
+        {!isEmpty && !isFilteredEmpty && layoutError !== null && (
+          <div className="p-6">
+            <StatusState
+              variant="error"
+              title="Graph layout failed"
+              description={layoutError}
+              actionLabel="Retry"
+              onAction={handleRetryLayout}
+            />
+          </div>
+        )}
+        {!isEmpty && !isFilteredEmpty && layoutError === null && (
           <ReactFlow
-            nodes={layout.nodes}
-            edges={layout.edges}
+            nodes={highlightedNodes}
+            edges={edges}
             nodeTypes={NODE_TYPES}
+            onNodesChange={handleNodesChange}
             onNodeClick={handleNodeClick}
             onEdgeClick={handleEdgeClick}
             fitView

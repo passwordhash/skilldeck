@@ -13,11 +13,11 @@ export function ErrorBanner({
   return (
     <div
       role="alert"
-      className="flex items-center justify-between gap-2 border-b border-status-danger bg-status-danger-soft px-3 py-1.5 text-xs text-status-danger"
+      className="flex items-start justify-between gap-2 border-b border-status-danger bg-status-danger-soft px-3 py-1.5 text-xs text-status-danger"
     >
       <div className="flex min-w-0 items-center gap-2">
         <AlertCircle className="h-4 w-4 shrink-0" />
-        <span className="truncate">{message}</span>
+        <span className="min-w-0 break-words">{message}</span>
       </div>
       <button
         type="button"

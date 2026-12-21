@@ -17,6 +17,7 @@ const (
 	IssueDuplicateMount     IssueKind = "duplicate_mount"
 	IssueNameMismatch       IssueKind = "name_mismatch"
 	IssueNestedSkillPack    IssueKind = "nested_skill_pack"
+	IssuePreRestoreBackup   IssueKind = "pre_restore_backup"
 )
 
 type IssueSeverity string

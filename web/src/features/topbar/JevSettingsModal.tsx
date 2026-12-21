@@ -8,7 +8,7 @@ import { ModalDialog } from "@/shared/components/ModalDialog";
 interface JevSettingsModalProps {
   open: boolean;
   onClose: () => void;
-  status: JevStatus | undefined;
+  status: JevStatus;
   onSave: (payload: JevSettingsIn) => void;
   isSaving: boolean;
   errorMessage: string | null;
@@ -30,7 +30,7 @@ export function JevSettingsModal({
   const [provider, setProvider] = useState<JevProvider>(initialProvider);
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState(status?.model ?? "");
-  const [baseUrl, setBaseUrl] = useState("");
+  const [baseUrl, setBaseUrl] = useState(status.baseUrl);
   const [autoAnalyzeOnScan, setAutoAnalyzeOnScan] = useState(
     status?.autoAnalyzeOnScan ?? false,
   );
@@ -48,7 +48,7 @@ export function JevSettingsModal({
   };
 
   return (
-    <ModalDialog open={open} title="Jev Semantic Analyzer Settings" onClose={onClose}>
+    <ModalDialog open={open} title="Jev Semantic Analyzer Settings" onClose={onClose} isBusy={isSaving}>
       <form onSubmit={handleSubmit} className="space-y-3">
         {errorMessage && (
           <p
@@ -64,7 +64,7 @@ export function JevSettingsModal({
           onProviderChange={setProvider}
           apiKey={apiKey}
           onApiKeyChange={setApiKey}
-          maskedKey={status?.maskedKey}
+          maskedKey={status.maskedKey}
           model={model}
           onModelChange={setModel}
           baseUrl={baseUrl}
@@ -76,6 +76,7 @@ export function JevSettingsModal({
         <div className="flex justify-end gap-2 pt-2">
           <button
             type="button"
+            disabled={isSaving}
             onClick={onClose}
             className="min-h-9 rounded-md border border-border bg-surface px-3 text-xs font-medium text-foreground hover:bg-surface-hover"
           >

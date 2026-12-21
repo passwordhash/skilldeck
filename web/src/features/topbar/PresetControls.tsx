@@ -19,6 +19,7 @@ export function PresetControls({
   isBusy,
 }: PresetControlsProps): JSX.Element {
   const [selectedId, setSelectedId] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const activeId = profiles.some((profile) => profile.id === selectedId)
     ? selectedId
     : "";
@@ -28,7 +29,10 @@ export function PresetControls({
       <select
         aria-label="Select profile preset"
         value={activeId}
-        onChange={(event) => setSelectedId(event.target.value)}
+        onChange={(event) => {
+          setConfirmDeleteId(null);
+          setSelectedId(event.target.value);
+        }}
         className="min-h-9 rounded-md border border-border bg-surface px-2.5 text-xs text-foreground"
       >
         <option value="">Presets ({String(profiles.length)})</option>
@@ -44,23 +48,39 @@ export function PresetControls({
           <button
             type="button"
             disabled={isBusy}
-            onClick={() => onApplyProfile(activeId)}
+            onClick={() => {
+              setConfirmDeleteId(null);
+              onApplyProfile(activeId);
+            }}
             className="min-h-9 rounded-md border border-border bg-surface px-2.5 text-xs font-medium text-foreground hover:bg-surface-hover disabled:opacity-50"
           >
             Apply
           </button>
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={() => {
-              onDeleteProfile(activeId);
-              setSelectedId("");
-            }}
-            aria-label="Delete selected preset"
-            className="inline-flex min-h-9 min-w-9 items-center justify-center rounded-md border border-border bg-surface text-status-danger hover:bg-status-danger-soft disabled:opacity-50"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </button>
+          {confirmDeleteId === activeId ? (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => {
+                  onDeleteProfile(activeId);
+                  setConfirmDeleteId(null);
+                  setSelectedId("");
+                }}
+                aria-label="Confirm delete preset"
+                className="min-h-9 rounded-md border border-status-danger bg-status-danger-soft px-2.5 text-xs font-medium text-status-danger disabled:opacity-50"
+              >
+                Confirm delete
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => setConfirmDeleteId(activeId)}
+                aria-label="Delete selected preset"
+                className="inline-flex min-h-9 min-w-9 items-center justify-center rounded-md border border-border bg-surface text-status-danger hover:bg-status-danger-soft disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            )}
         </>
       )}
 

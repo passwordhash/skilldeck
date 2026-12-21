@@ -272,6 +272,7 @@ func (u *CatalogUseCase) buildJevStatus(ctx context.Context, entities []models.E
 		Provider:          config.Provider,
 		MaskedKey:         config.MaskedKey,
 		Model:             config.Model,
+		BaseURL:           config.BaseURL,
 		AutoAnalyzeOnScan: config.AutoAnalyzeOnScan,
 		CachedCount:       cacheStats.Count,
 		UnindexedCount:    unindexed,
@@ -307,7 +308,7 @@ func classifyContextLayerKind(filePath, projectRoot string) models.ContextLayerK
 	if strings.Contains(base, "APPEND_SYSTEM") {
 		return models.ContextLayerAppendSystem
 	}
-	if projectRoot != "" && strings.HasPrefix(filePath, projectRoot) {
+	if projectRoot != "" && pathIsUnder(filePath, projectRoot) {
 		return models.ContextLayerProjectInstructions
 	}
 	return models.ContextLayerGlobalInstructions
@@ -391,4 +392,15 @@ func resolveEntityEffectiveMode(
 		}
 	}
 	return models.VisibilityModeOff
+}
+
+// pathIsUnder reports whether filePath is projectRoot itself or lies inside it. The
+// comparison respects directory boundaries, so /a/bc is not under /a/b.
+func pathIsUnder(filePath, projectRoot string) bool {
+	cleanRoot := filepath.Clean(projectRoot)
+	cleanFile := filepath.Clean(filePath)
+	if cleanFile == cleanRoot {
+		return true
+	}
+	return strings.HasPrefix(cleanFile, cleanRoot+string(filepath.Separator))
 }

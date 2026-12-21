@@ -276,7 +276,7 @@ func TestFixDoctorSplitBrainAndRestore(t *testing.T) {
 			if err != nil {
 				t.Fatalf("RestoreBackup failed: %v", err)
 			}
-			if restored.RestoredAt == nil {
+			if restored.Record.RestoredAt == nil {
 				t.Fatalf("expected RestoredAt to be set")
 			}
 
@@ -312,12 +312,13 @@ func TestStartWatcher(t *testing.T) {
 			defer cancel()
 
 			triggered := make(chan struct{}, 1)
-			err := StartWatcher(ctx, []string{root}, func() {
+			err := StartWatcher(ctx, []string{root}, func() error {
 				select {
 				case triggered <- struct{}{}:
 				default:
 				}
-			})
+				return nil
+			}, nil)
 			if err != nil {
 				t.Fatalf("StartWatcher failed: %v", err)
 			}

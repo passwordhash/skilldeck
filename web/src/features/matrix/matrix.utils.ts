@@ -13,7 +13,7 @@ import type { MatrixKindFilter } from "@/config/workbench.config";
 import {
   getSupportedModes,
   resolveEffectiveMode,
-  resolvePolicyScope,
+  resolvePolicyTarget,
 } from "@/shared/lib/entity.utils";
 
 export interface MatrixFilterParams {
@@ -78,14 +78,14 @@ export function buildBulkPolicyItems(
   if (!targetHarness || selectedEntities.length === 0) {
     return [];
   }
-  const scope = resolvePolicyScope(targetHarness, projectRoot);
+  const target = resolvePolicyTarget(targetHarness, projectRoot);
   return selectedEntities
     .filter((entity) => getSupportedModes(targetHarness, entity.kind).includes(mode))
     .map((entity) => ({
       entityId: entity.id,
       harnessId: targetHarness.id,
-      scope,
-      projectRoot,
+      scope: target.scope,
+      projectRoot: target.projectRoot,
       mode,
     }));
 }

@@ -13,6 +13,7 @@ export function DoctorIssueDiff({ unifiedDiff }: DoctorIssueDiffProps): JSX.Elem
     <div className="mt-2 border-t border-border pt-2">
       <button
         type="button"
+        aria-expanded={diffOpen}
         onClick={() => setDiffOpen((previous) => !previous)}
         className="inline-flex min-h-9 items-center gap-1 text-xs font-medium text-foreground-muted hover:text-foreground"
       >

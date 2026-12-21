@@ -10,6 +10,7 @@ interface MatrixBulkBarProps {
   harnesses: HarnessDescriptor[];
   onBulkApply: (mode: VisibilityMode) => void;
   isBulkUpdating: boolean;
+  bulkSummary: { applied: number; skipped: number } | null;
 }
 
 export function MatrixBulkBar({
@@ -19,9 +20,20 @@ export function MatrixBulkBar({
   harnesses,
   onBulkApply,
   isBulkUpdating,
+  bulkSummary,
 }: MatrixBulkBarProps): JSX.Element | null {
   if (selectedEntities.length === 0) {
-    return null;
+    if (!bulkSummary) {
+      return null;
+    }
+    return (
+      <p
+        role="status"
+        className="rounded-md border border-border bg-surface-elevated px-3 py-1.5 text-xs text-foreground-muted tabular-nums"
+      >
+        Applied to {bulkSummary.applied}, skipped {bulkSummary.skipped}
+      </p>
+    );
   }
 
   const targetHarness = harnesses.find((harness) => harness.id === bulkHarnessId);
@@ -39,6 +51,11 @@ export function MatrixBulkBar({
       <span className="font-medium text-foreground tabular-nums">
         {selectedEntities.length} selected
       </span>
+      {bulkSummary && (
+        <span role="status" className="text-foreground-muted tabular-nums">
+          Applied to {bulkSummary.applied}, skipped {bulkSummary.skipped}
+        </span>
+      )}
       <select
         aria-label="Bulk target harness"
         value={bulkHarnessId}

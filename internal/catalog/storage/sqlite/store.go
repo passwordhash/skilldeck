@@ -165,10 +165,15 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		}
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", dataSourceName(dbPath))
 	if err != nil {
 		return nil, fmt.Errorf("Open: sql.Open: %w", err)
 	}
+	// Every writer and reader of this single-user, single-process tool shares one
+	// connection: writes are serialized inside the process and SQLITE_BUSY cannot come from
+	// the pool. Cross-process access is still guarded by busy_timeout. A second connection
+	// would only add lock contention between the watcher rescan and UI requests.
+	db.SetMaxOpenConns(1)
 
 	pragmas := []string{
 		"PRAGMA journal_mode=WAL;",
@@ -188,6 +193,17 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	}
 
 	return &Store{db: db}, nil
+}
+
+// dataSourceName builds the modernc.org/sqlite DSN. PRAGMAs in the DSN apply to every
+// connection the driver opens; PRAGMAs run through Exec reach only the one connection that
+// ran them. foreign_keys and busy_timeout are per-connection settings, journal_mode=WAL is
+// stored in the database file.
+func dataSourceName(dbPath string) string {
+	if dbPath == ":memory:" {
+		return "file::memory:?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
+	}
+	return "file:" + dbPath + "?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
 }
 
 func (store *Store) Close() error {

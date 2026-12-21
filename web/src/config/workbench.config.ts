@@ -84,3 +84,8 @@ export const MAX_JEV_THRESHOLD = 0.95;
 export const GLOBAL_PROJECT_VALUE = "";
 export const ALL_FILTER_VALUE = "__all__";
 export const THEME_STORAGE_KEY = "skilldeck-theme";
+export const LIVE_POLL_MS = 3000;
+
+export const API_ERROR_CODES = {
+  JEV_NOT_CONFIGURED: "jev_not_configured",
+} as const;

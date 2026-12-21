@@ -19,8 +19,10 @@ const sessionLookbackDays = 30
 type CatalogUseCase struct {
 	dependencies Dependencies
 	mutex        sync.RWMutex
-	anomalies    []models.DoctorIssue
-	projects     []models.ProjectSummary
+	// policyMutex serializes every write of policies and of the harness configs they project to.
+	policyMutex sync.Mutex
+	anomalies   []models.DoctorIssue
+	projects    []models.ProjectSummary
 }
 
 func NewCatalogUseCase(dependencies Dependencies) *CatalogUseCase {
@@ -111,15 +113,6 @@ func (u *CatalogUseCase) Scan(ctx context.Context) (models.CatalogSnapshot, erro
 func (u *CatalogUseCase) GetSnapshot(ctx context.Context, projectRoot string) (models.CatalogSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return models.CatalogSnapshot{}, fmt.Errorf("GetSnapshot: %w", err)
-	}
-	catalog, err := u.dependencies.Store.LoadCatalog(ctx)
-	if err != nil {
-		return models.CatalogSnapshot{}, fmt.Errorf("GetSnapshot: %w", err)
-	}
-	if len(catalog.Entities) == 0 && len(catalog.Sources) == 0 && u.dependencies.Scanner != nil {
-		if _, scanErr := u.Scan(ctx); scanErr != nil {
-			return models.CatalogSnapshot{}, fmt.Errorf("GetSnapshot: %w", scanErr)
-		}
 	}
 	snapshot, err := u.buildSnapshot(ctx, projectRoot)
 	if err != nil {

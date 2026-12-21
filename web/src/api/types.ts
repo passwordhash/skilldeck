@@ -42,6 +42,7 @@ import type {
   effectiveContextItemSchema,
   entityContentDetailSchema,
   jevAnalysisSummarySchema,
+  restoreBackupOutSchema,
   setPolicyOutSchema,
 } from "@/api/schemas.endpoints";
 
@@ -84,7 +85,9 @@ export type EffectiveContextItem = z.infer<typeof effectiveContextItemSchema>;
 export type ContextPreview = z.infer<typeof contextPreviewSchema>;
 export type JevAnalysisSummary = z.infer<typeof jevAnalysisSummarySchema>;
 export type EdgeOverride = z.infer<typeof edgeOverrideSchema>;
+export type EdgeOverrideVerdict = Exclude<EdgeVerdict, "">;
 export type BackupRecord = z.infer<typeof backupRecordSchema>;
+export type RestoreBackupOut = z.infer<typeof restoreBackupOutSchema>;
 
 export interface SetPolicyIn {
   entityId: string;
@@ -104,7 +107,7 @@ export interface EdgeOverrideIn {
   fromEntityId: string;
   targetSlug: string;
   edgeKind: EdgeKind;
-  verdict: EdgeVerdict;
+  verdict: EdgeOverrideVerdict;
 }
 
 export interface JevSettingsIn {

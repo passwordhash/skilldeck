@@ -23,5 +23,5 @@ type CatalogService interface {
 	UpdateJevSettings(ctx context.Context, config models.JevConfig) (models.JevStatus, error)
 	FixDoctorIssue(ctx context.Context, input models.DoctorFixIn) (models.DoctorSummary, error)
 	ListBackups(ctx context.Context) ([]models.BackupRecord, error)
-	RestoreBackup(ctx context.Context, backupID string) (models.BackupRecord, error)
+	RestoreBackup(ctx context.Context, backupID string) (models.RestoreBackupOut, error)
 }

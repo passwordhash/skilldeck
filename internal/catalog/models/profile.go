@@ -15,6 +15,7 @@ type Profile struct {
 	ID          string         `json:"id"`
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
+	ProjectRoot string         `json:"projectRoot"`
 	Entries     []ProfileEntry `json:"entries"`
 	CreatedAt   time.Time      `json:"createdAt"`
 	UpdatedAt   time.Time      `json:"updatedAt"`

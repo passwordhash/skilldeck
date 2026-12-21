@@ -34,6 +34,7 @@ interface MatrixToolbarProps {
   harnesses: HarnessDescriptor[];
   onBulkApply: (mode: VisibilityMode) => void;
   isBulkUpdating: boolean;
+  bulkSummary: { applied: number; skipped: number } | null;
 }
 
 const KIND_OPTIONS: SegmentedOption<MatrixKindFilter>[] = [
@@ -62,6 +63,7 @@ export function MatrixToolbar({
   harnesses,
   onBulkApply,
   isBulkUpdating,
+  bulkSummary,
 }: MatrixToolbarProps): JSX.Element {
   return (
     <div className="space-y-2 border-b border-border bg-surface-elevated px-3 py-2">
@@ -134,6 +136,7 @@ export function MatrixToolbar({
         harnesses={harnesses}
         onBulkApply={onBulkApply}
         isBulkUpdating={isBulkUpdating}
+        bulkSummary={bulkSummary}
       />
     </div>
   );

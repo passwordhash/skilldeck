@@ -112,6 +112,101 @@ func (store *Store) SavePoliciesBulk(ctx context.Context, rules []models.PolicyR
 	return nil
 }
 
+// PolicySelection selects policy rules to delete. All deletes every rule. Otherwise Scope is
+// required; ProjectRoot further narrows a project-scope selection.
+type PolicySelection struct {
+	All         bool
+	Scope       models.PolicyScope
+	ProjectRoot string
+}
+
+// ReplacePolicies atomically replaces the rules matched by selection with rules: the
+// selected rules are deleted and the replacements upserted in one transaction, so the store
+// never misses the rules a profile replaced. It returns the rules that were removed so a
+// failed caller can put them back.
+func (store *Store) ReplacePolicies(ctx context.Context, selection PolicySelection, rules []models.PolicyRule) ([]models.PolicyRule, error) {
+	query := "SELECT entity_id, harness_id, scope, project_root, desired_mode FROM policies"
+	deleteQuery := "DELETE FROM policies"
+	args := make([]any, 0, 2)
+	if !selection.All {
+		if _, err := models.ParsePolicyScope(string(selection.Scope)); err != nil {
+			return nil, fmt.Errorf("ReplacePolicies: %w", err)
+		}
+		where := " WHERE scope = ?"
+		args = append(args, string(selection.Scope))
+		if selection.Scope == models.PolicyScopeProject && selection.ProjectRoot != "" {
+			where += " AND project_root = ?"
+			args = append(args, selection.ProjectRoot)
+		}
+		query += where
+		deleteQuery += where
+	}
+
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("ReplacePolicies: begin tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	removed := make([]models.PolicyRule, 0)
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("ReplacePolicies: select: %w", err)
+	}
+	for rows.Next() {
+		var rule models.PolicyRule
+		var harnessID, scope, desiredMode string
+		if err := rows.Scan(&rule.EntityID, &harnessID, &scope, &rule.ProjectRoot, &desiredMode); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("ReplacePolicies: scan: %w", err)
+		}
+		rule.HarnessID = models.HarnessID(harnessID)
+		rule.Scope = models.PolicyScope(scope)
+		rule.DesiredMode = models.VisibilityMode(desiredMode)
+		removed = append(removed, rule)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("ReplacePolicies: rows: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("ReplacePolicies: close rows: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, deleteQuery, args...); err != nil {
+		return nil, fmt.Errorf("ReplacePolicies: delete: %w", err)
+	}
+	for _, rule := range rules {
+		updatedAt := rule.UpdatedAt
+		if updatedAt.IsZero() {
+			updatedAt = time.Now().UTC()
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO policies (entity_id, harness_id, scope, project_root, desired_mode, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(entity_id, harness_id, scope, project_root) DO UPDATE SET
+			   desired_mode = excluded.desired_mode,
+			   updated_at = excluded.updated_at`,
+			rule.EntityID,
+			string(rule.HarnessID),
+			string(rule.Scope),
+			rule.ProjectRoot,
+			string(rule.DesiredMode),
+			updatedAt.UTC().Format(time.RFC3339Nano),
+		); err != nil {
+			return nil, fmt.Errorf("ReplacePolicies: upsert: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("ReplacePolicies: commit: %w", err)
+	}
+	return removed, nil
+}
+
 func (store *Store) GetEdgeOverrides(ctx context.Context) ([]models.EdgeOverride, error) {
 	rows, err := store.db.QueryContext(
 		ctx,

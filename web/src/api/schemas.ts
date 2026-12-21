@@ -133,6 +133,7 @@ export const jevStatusSchema = z.object({
   provider: jevProviderSchema,
   maskedKey: z.string(),
   model: z.string(),
+  baseUrl: z.string(),
   autoAnalyzeOnScan: z.boolean(),
   cachedCount: z.number(),
   unindexedCount: z.number(),

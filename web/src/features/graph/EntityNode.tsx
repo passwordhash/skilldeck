@@ -39,12 +39,14 @@ function EntityNodeBase({ data }: NodeProps): JSX.Element {
         <div className="flex items-center gap-1.5">
           {entity.hasBrokenDeps && (
             <AlertTriangle
+              role="img"
               aria-label="Broken dependency"
               className="h-3.5 w-3.5 text-status-danger"
             />
           )}
           {entity.hasDrift && (
             <GitBranch
+              role="img"
               aria-label="Split-brain drift"
               className="h-3.5 w-3.5 text-status-warning"
             />

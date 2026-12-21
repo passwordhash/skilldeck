@@ -21,33 +21,40 @@ func (u *CatalogUseCase) FixDoctorIssue(ctx context.Context, input models.Doctor
 	if err != nil {
 		return models.DoctorSummary{}, fmt.Errorf("FixDoctorIssue: %w", err)
 	}
-
-	snapshot, err := u.buildSnapshot(ctx, "")
-	if err != nil {
-		return models.DoctorSummary{}, fmt.Errorf("FixDoctorIssue: %w", err)
-	}
-	issue, err := findDoctorIssueByID(snapshot.DoctorSummary.Issues, input.IssueID)
-	if err != nil {
+	if err := u.applyDoctorFixLocked(ctx, input, action); err != nil {
 		return models.DoctorSummary{}, fmt.Errorf("FixDoctorIssue: %w", err)
 	}
 
-	if err := u.applyDoctorFix(ctx, snapshot, issue, action); err != nil {
-		return models.DoctorSummary{}, fmt.Errorf("FixDoctorIssue: %w", err)
-	}
-
+	// The fix is already applied. The rescan runs without the policy mutex: Scan can start
+	// a Jev analysis, and holding the lock across it would stall every policy mutation. A
+	// failing rescan must not turn that into an error: fall back to the stored catalog.
 	if u.dependencies.Scanner != nil {
-		updated, scanErr := u.Scan(ctx)
-		if scanErr != nil {
-			return models.DoctorSummary{}, fmt.Errorf("FixDoctorIssue: %w", scanErr)
+		if updated, scanErr := u.Scan(ctx); scanErr == nil {
+			return updated.DoctorSummary, nil
 		}
-		return updated.DoctorSummary, nil
 	}
-
 	updated, err := u.buildSnapshot(ctx, "")
 	if err != nil {
 		return models.DoctorSummary{}, fmt.Errorf("FixDoctorIssue: %w", err)
 	}
 	return updated.DoctorSummary, nil
+}
+
+// applyDoctorFixLocked finds the issue in the current snapshot and applies the fix under
+// the policy mutex: fix actions mutate policies and harness configs.
+func (u *CatalogUseCase) applyDoctorFixLocked(ctx context.Context, input models.DoctorFixIn, action models.FixAction) error {
+	u.policyMutex.Lock()
+	defer u.policyMutex.Unlock()
+
+	snapshot, err := u.buildSnapshot(ctx, "")
+	if err != nil {
+		return err
+	}
+	issue, err := findDoctorIssueByID(snapshot.DoctorSummary.Issues, input.IssueID)
+	if err != nil {
+		return err
+	}
+	return u.applyDoctorFix(ctx, snapshot, issue, action)
 }
 
 func (u *CatalogUseCase) ListBackups(ctx context.Context) ([]models.BackupRecord, error) {
@@ -61,35 +68,72 @@ func (u *CatalogUseCase) ListBackups(ctx context.Context) ([]models.BackupRecord
 	return nonNilSlice(backups), nil
 }
 
-func (u *CatalogUseCase) RestoreBackup(ctx context.Context, backupID string) (models.BackupRecord, error) {
+// RestoreBackup restores a backup. When the original path exists, its current state is
+// saved as a pre_restore_backup first and returned next to the restored record.
+func (u *CatalogUseCase) RestoreBackup(ctx context.Context, backupID string) (models.RestoreBackupOut, error) {
 	if err := ctx.Err(); err != nil {
-		return models.BackupRecord{}, fmt.Errorf("RestoreBackup: %w", err)
+		return models.RestoreBackupOut{}, fmt.Errorf("RestoreBackup: %w", err)
 	}
 	if u.dependencies.BackupManager == nil {
-		return models.BackupRecord{}, fmt.Errorf("RestoreBackup: %w", models.ErrInvalidInput)
+		return models.RestoreBackupOut{}, fmt.Errorf("RestoreBackup: %w", models.ErrInvalidInput)
 	}
 	backups, err := u.dependencies.Store.GetBackups(ctx)
 	if err != nil {
-		return models.BackupRecord{}, fmt.Errorf("RestoreBackup: %w", err)
+		return models.RestoreBackupOut{}, fmt.Errorf("RestoreBackup: %w", err)
 	}
 	record, err := findBackupByID(backups, backupID)
 	if err != nil {
-		return models.BackupRecord{}, fmt.Errorf("RestoreBackup: %w", err)
+		return models.RestoreBackupOut{}, fmt.Errorf("RestoreBackup: %w", err)
+	}
+
+	preRestore, err := u.createPreRestoreBackup(ctx, record)
+	if err != nil {
+		return models.RestoreBackupOut{}, fmt.Errorf("RestoreBackup: %w", err)
 	}
 
 	if err := u.dependencies.BackupManager.RestoreBackup(ctx, record); err != nil {
-		return models.BackupRecord{}, fmt.Errorf("RestoreBackup: %w", err)
+		return models.RestoreBackupOut{}, fmt.Errorf("RestoreBackup: %w", err)
 	}
 	now := time.Now().UTC()
 	if err := u.dependencies.Store.MarkBackupRestored(ctx, record.ID, now); err != nil {
-		return models.BackupRecord{}, fmt.Errorf("RestoreBackup: %w", err)
+		return models.RestoreBackupOut{}, fmt.Errorf("RestoreBackup: %w", err)
 	}
-	record.RestoredAt = new(now)
+	record.RestoredAt = &now
 
 	if u.dependencies.Scanner != nil {
 		_, _ = u.Scan(ctx)
 	}
-	return record, nil
+	return models.RestoreBackupOut{
+		Record:           record,
+		PreRestoreBackup: preRestore,
+	}, nil
+}
+
+// createPreRestoreBackup snapshots the current state of record.OriginalPath. It returns nil
+// when the path does not exist, so there is nothing to save.
+func (u *CatalogUseCase) createPreRestoreBackup(
+	ctx context.Context,
+	record models.BackupRecord,
+) (*models.BackupRecord, error) {
+	if _, err := os.Lstat(record.OriginalPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("stat %s: %w", record.OriginalPath, err)
+	}
+	created, err := u.dependencies.BackupManager.CreateBackup(ctx, harnesses.CreateBackupParams{
+		IssueKind:  models.IssuePreRestoreBackup,
+		Summary:    fmt.Sprintf("State of %s before restore of %s", record.OriginalPath, record.ID),
+		TargetPath: record.OriginalPath,
+		Meta:       map[string]string{"restoredBackupId": record.ID},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := u.dependencies.Store.SaveBackup(ctx, created); err != nil {
+		return nil, err
+	}
+	return &created, nil
 }
 
 func (u *CatalogUseCase) applyDoctorFix(
@@ -138,7 +182,7 @@ func (u *CatalogUseCase) fixSetManual(
 	if len(items) == 0 {
 		return nil
 	}
-	_, err = u.SetPoliciesBulk(ctx, models.BulkPolicyIn{Items: items})
+	_, err = u.setPoliciesBulkLocked(ctx, models.BulkPolicyIn{Items: items})
 	if err != nil {
 		return fmt.Errorf("fixSetManual: %w", err)
 	}
@@ -158,7 +202,7 @@ func (u *CatalogUseCase) fixEnableDependency(
 	if harnessID == "" && len(snapshot.Harnesses) > 0 {
 		harnessID = snapshot.Harnesses[0].ID
 	}
-	_, err = u.SetPolicy(ctx, models.SetPolicyIn{
+	_, err = u.setPolicyLocked(ctx, models.SetPolicyIn{
 		EntityID:  target.ID,
 		HarnessID: harnessID,
 		Scope:     models.PolicyScopeGlobal,

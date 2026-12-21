@@ -8,7 +8,9 @@ import (
 	"io"
 	"net/http"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -67,11 +69,28 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		_ = app.Close()
 	}()
 
+	warn := func(format string, args ...any) {
+		if stderr != nil {
+			_, _ = fmt.Fprintf(stderr, "warning: "+format+"\n", args...)
+		}
+	}
+	// One scan at startup: projects and file anomalies live only in process memory.
+	if _, scanErr := app.useCase.Scan(ctx); scanErr != nil {
+		warn("startup scan failed: %v", scanErr)
+	}
+	if syncErr := app.useCase.SyncPoliciesFromStore(ctx); syncErr != nil {
+		warn("harness configs were not synced with stored policies: %v", syncErr)
+	}
+
 	watchRoots := usecase.DefaultWatchRoots(app.paths.homeDir)
-	if watchErr := usecase.StartWatcher(ctx, watchRoots, func() {
-		_, _ = app.useCase.Scan(ctx)
-	}); watchErr != nil && stderr != nil {
-		_, _ = fmt.Fprintf(stderr, "warning: filesystem watcher disabled: %v\n", watchErr)
+	watchErr := usecase.StartWatcher(ctx, watchRoots, func() error {
+		_, err := app.useCase.Scan(ctx)
+		return err
+	}, func(err error) {
+		warn("%v", err)
+	})
+	if watchErr != nil {
+		warn("filesystem watcher disabled: %v", watchErr)
 	}
 
 	staticFS, err := web.StaticFS()
@@ -133,6 +152,9 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	defer func() {
 		_ = app.Close()
 	}()
+	if _, scanErr := app.useCase.Scan(ctx); scanErr != nil {
+		return fmt.Errorf("runStatus: %w", scanErr)
+	}
 
 	snapshot, err := app.useCase.GetSnapshot(ctx, *project)
 	if err != nil {
@@ -182,6 +204,13 @@ func runSet(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	if err := flagSet.Parse(args[1:]); err != nil {
 		return fmt.Errorf("runSet: %w", err)
 	}
+	if strings.TrimSpace(*projectFlag) != "" {
+		absoluteProject, absErr := filepath.Abs(*projectFlag)
+		if absErr != nil {
+			return fmt.Errorf("runSet: %w", absErr)
+		}
+		*projectFlag = filepath.Clean(absoluteProject)
+	}
 
 	mode, err := models.ParseVisibilityMode(*modeFlag)
 	if err != nil {
@@ -201,6 +230,7 @@ func runSet(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		return fmt.Errorf("runSet: %w", err)
 	}
 	entity, err := findEntityByNameOrID(snapshot.Entities, entityName)
+	_ = entity
 	if err != nil {
 		return fmt.Errorf("runSet: %w", err)
 	}
@@ -219,6 +249,24 @@ func runSet(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		}
 	} else {
 		targetHarnesses = append(targetHarnesses, models.HarnessID(*harnessFlag))
+	}
+
+	if len(targetHarnesses) == 0 {
+		harnessIDs := make([]string, 0, len(snapshot.Harnesses))
+		for _, descriptor := range snapshot.Harnesses {
+			harnessIDs = append(harnessIDs, string(descriptor.ID))
+		}
+		if stderr != nil {
+			_, _ = fmt.Fprintf(
+				stderr,
+				"warning: no harness supports mode %s for %s %q (harnesses: %s)\n",
+				mode,
+				entity.Kind,
+				entity.CanonicalName,
+				strings.Join(harnessIDs, ", "),
+			)
+		}
+		return fmt.Errorf("runSet: %w", models.ErrUnsupportedMode)
 	}
 
 	items := make([]models.SetPolicyIn, 0, len(targetHarnesses))
@@ -288,6 +336,9 @@ func runProfile(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		if len(args) < 2 {
 			return fmt.Errorf("runProfile: %w: profile name or id required", models.ErrInvalidInput)
 		}
+		if _, scanErr := app.useCase.Scan(ctx); scanErr != nil {
+			return fmt.Errorf("runProfile: %w", scanErr)
+		}
 		if _, applyErr := app.useCase.ApplyProfile(ctx, args[1]); applyErr != nil {
 			return fmt.Errorf("runProfile: %w", applyErr)
 		}
@@ -332,6 +383,9 @@ func runDoctor(ctx context.Context, stdout, stderr io.Writer) error {
 		_ = app.Close()
 	}()
 
+	if _, scanErr := app.useCase.Scan(ctx); scanErr != nil {
+		return fmt.Errorf("runDoctor: %w", scanErr)
+	}
 	snapshot, err := app.useCase.GetSnapshot(ctx, "")
 	if err != nil {
 		return fmt.Errorf("runDoctor: %w", err)
@@ -378,11 +432,19 @@ func runBackup(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		if len(args) < 2 {
 			return fmt.Errorf("runBackup: %w: backup id required", models.ErrInvalidInput)
 		}
-		record, restoreErr := app.useCase.RestoreBackup(ctx, args[1])
+		result, restoreErr := app.useCase.RestoreBackup(ctx, args[1])
 		if restoreErr != nil {
 			return fmt.Errorf("runBackup: %w", restoreErr)
 		}
-		_, _ = fmt.Fprintf(stdout, "Restored backup %s to %s\n", record.ID, record.OriginalPath)
+		_, _ = fmt.Fprintf(stdout, "Restored backup %s to %s\n", result.Record.ID, result.Record.OriginalPath)
+		if result.PreRestoreBackup != nil {
+			_, _ = fmt.Fprintf(
+				stdout,
+				"Previous state of %s saved as pre-restore backup %s\n",
+				result.PreRestoreBackup.OriginalPath,
+				result.PreRestoreBackup.ID,
+			)
+		}
 		return nil
 	default:
 		return fmt.Errorf("runBackup: unknown subcommand %q", args[0])
