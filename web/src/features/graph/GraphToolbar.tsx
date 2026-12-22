@@ -1,17 +1,20 @@
 import type { JSX } from "react";
 import { RotateCcw, Search } from "lucide-react";
-import type { HarnessDescriptor } from "@/api/types";
+import type { EntityKind, HarnessDescriptor } from "@/api/types";
 import {
   ALL_FILTER_VALUE,
   MAX_JEV_THRESHOLD,
   MIN_JEV_THRESHOLD,
 } from "@/config/workbench.config";
+import { GraphKindMultiToggle } from "@/features/graph/GraphKindMultiToggle";
 import { GraphToolbarToggles } from "@/features/graph/GraphToolbarToggles";
 import { formatProbability } from "@/shared/lib/formatters";
 
 interface GraphToolbarProps {
   search: string;
   onSearchChange: (value: string) => void;
+  visibleKinds: ReadonlySet<EntityKind>;
+  onToggleKind: (kind: EntityKind) => void;
   jevThreshold: number;
   onJevThresholdChange: (value: number) => void;
   harnessId: string;
@@ -30,6 +33,8 @@ interface GraphToolbarProps {
 export function GraphToolbar({
   search,
   onSearchChange,
+  visibleKinds,
+  onToggleKind,
   jevThreshold,
   onJevThresholdChange,
   harnessId,
@@ -57,6 +62,11 @@ export function GraphToolbar({
           className="min-h-9 w-full rounded-md border border-border bg-surface pe-2.5 ps-8 text-xs text-foreground"
         />
       </div>
+
+      <GraphKindMultiToggle
+        visibleKinds={visibleKinds}
+        onToggleKind={onToggleKind}
+      />
 
       <label className="inline-flex min-h-9 items-center gap-2 rounded-md border border-border bg-surface px-2.5 text-xs text-foreground">
         <span className="text-foreground-muted">Jev ≥</span>

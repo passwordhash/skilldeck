@@ -8,10 +8,11 @@ import {
   useNodesState,
 } from "@xyflow/react";
 import type { Edge, Node, NodeChange } from "@xyflow/react";
-import type { CatalogSnapshot, GraphEdge } from "@/api/types";
+import type { CatalogSnapshot, EntityKind, GraphEdge } from "@/api/types";
 import {
   ALL_FILTER_VALUE,
   DEFAULT_JEV_THRESHOLD,
+  GRAPH_ENTITY_KINDS,
 } from "@/config/workbench.config";
 import { EntityNode } from "@/features/graph/EntityNode";
 import {
@@ -40,6 +41,9 @@ export function GraphScreen({
   onSelectEntity,
 }: GraphScreenProps): JSX.Element {
   const [search, setSearch] = useState("");
+  const [visibleKinds, setVisibleKinds] = useState<ReadonlySet<EntityKind>>(
+    () => new Set(GRAPH_ENTITY_KINDS),
+  );
   const [jevThreshold, setJevThreshold] = useState(DEFAULT_JEV_THRESHOLD);
   const [harnessId, setHarnessId] = useState(ALL_FILTER_VALUE);
   const [domainTag, setDomainTag] = useState(ALL_FILTER_VALUE);
@@ -65,6 +69,7 @@ export function GraphScreen({
         snapshot.edges,
         snapshot.doctorSummary.issues,
         {
+          visibleKinds,
           jevThreshold: debouncedThreshold,
           harnessId,
           domainTag,
@@ -77,6 +82,7 @@ export function GraphScreen({
       snapshot.entities,
       snapshot.edges,
       snapshot.doctorSummary.issues,
+      visibleKinds,
       debouncedThreshold,
       harnessId,
       domainTag,
@@ -143,8 +149,21 @@ export function GraphScreen({
     setLayoutNonce((nonce) => nonce + 1);
   }, []);
 
+  const handleToggleKind = useCallback((kind: EntityKind): void => {
+    setVisibleKinds((previous) => {
+      const next = new Set(previous);
+      if (next.has(kind)) {
+        next.delete(kind);
+      } else {
+        next.add(kind);
+      }
+      return next;
+    });
+  }, []);
+
   const handleResetFilters = useCallback((): void => {
     setSearch("");
+    setVisibleKinds(new Set(GRAPH_ENTITY_KINDS));
     setJevThreshold(DEFAULT_JEV_THRESHOLD);
     setHarnessId(ALL_FILTER_VALUE);
     setDomainTag(ALL_FILTER_VALUE);
@@ -185,6 +204,8 @@ export function GraphScreen({
       <GraphToolbar
         search={search}
         onSearchChange={setSearch}
+        visibleKinds={visibleKinds}
+        onToggleKind={handleToggleKind}
         jevThreshold={jevThreshold}
         onJevThresholdChange={setJevThreshold}
         harnessId={harnessId}
@@ -215,7 +236,7 @@ export function GraphScreen({
             <StatusState
               variant="filtered-empty"
               title="No matching graph nodes"
-              description="Adjust your harness, domain, or broken-only filters to see entities."
+              description="Adjust your entity types, harness, domain, or broken-only filters to see entities."
               actionLabel="Reset Filters"
               onAction={handleResetFilters}
             />

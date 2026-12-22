@@ -1,6 +1,7 @@
 import type {
   DoctorIssue,
   Entity,
+  EntityKind,
   GraphEdge,
   VisibilityMode,
 } from "@/api/types";
@@ -14,6 +15,7 @@ import {
 import { resolveEffectiveMode } from "@/shared/lib/entity.utils";
 
 export interface GraphFilters {
+  visibleKinds: ReadonlySet<EntityKind>;
   jevThreshold: number;
   harnessId: string;
   domainTag: string;
@@ -103,6 +105,9 @@ export function filterGraphData(
   }
 
   const visibleEntities = entities.filter((entity) => {
+    if (!filters.visibleKinds.has(entity.kind)) {
+      return false;
+    }
     if (filters.hideBuiltin && entity.isBuiltin) {
       return false;
     }

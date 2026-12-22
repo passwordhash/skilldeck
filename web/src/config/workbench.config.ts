@@ -20,6 +20,13 @@ export const ENTITY_KINDS = {
   CONTEXT_DOC: "context_doc",
 } as const;
 
+export const GRAPH_ENTITY_KINDS = [
+  ENTITY_KINDS.SKILL,
+  ENTITY_KINDS.PROMPT,
+  ENTITY_KINDS.AGENT,
+  ENTITY_KINDS.CONTEXT_DOC,
+] as const;
+
 export const MATRIX_KIND_FILTERS = {
   ALL: "all",
   SKILL: "skill",
